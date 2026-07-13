@@ -12,6 +12,9 @@
 <p align="center">
   <sup>1</sup>Seoul National University
 </p>
+<p align="center">
+  ECCV 2026
+</p>
 
 <p align="center">
   <a href="https://jaewon040.github.io/4dgs360/"><img src='https://img.shields.io/badge/Project_Page-Website-green?logo=googlechrome&logoColor=white' alt='Project Page'></a>
