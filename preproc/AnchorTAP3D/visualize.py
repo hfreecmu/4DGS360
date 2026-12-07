@@ -50,7 +50,7 @@ def process_point_cloud_data(input_path, output_file, width=256, height=192, fps
         visibilities = None  # npz files don't have visibility info
     else:
         # Load from npy files
-        tapip3d_dir = input_path / "Tapip3d"
+        tapip3d_dir = input_path / "anchortap3d"
 
         # Load video, depths, intrinsics, extrinsics
         video = np.load(tapip3d_dir / "vid" / "1x" / "video.npy")

@@ -545,7 +545,7 @@ def sample_initial_bases_centers(
     else:
         model = HDBSCAN(min_cluster_size=20, max_cluster_size=num_tracks // 4)
     model.fit(vel_dirs)
-    labels = model.labels_
+    labels = model.labels_.get()
     num_bases = labels.max().item() + 1
     sampled_centers = torch.stack(
         [
