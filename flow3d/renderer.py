@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -5,6 +7,7 @@ from loguru import logger as guru
 from nerfview import CameraState
 
 from flow3d.scene_model import SceneModel
+from flow3d.structure import StemTree
 from flow3d.vis.utils import get_server
 from flow3d.vis.viewer import DynamicViewer
 
@@ -30,7 +33,7 @@ class Renderer:
         if port is not None:
             server = get_server(port=port)
             self.viewer = DynamicViewer(
-                server, self.render_fn, model.num_frames, work_dir, mode="rendering"
+                server, self.render_fn, model.num_frames, work_dir, mode="rendering", model=model
             )
 
         # Camera visualization state
@@ -125,13 +128,23 @@ class Renderer:
 
     @staticmethod
     def init_from_checkpoint(
-        path: str, device: torch.device, *args, **kwargs
+        path: str, device: torch.device, *args, structure_path=None, scene_norm_dict=None, **kwargs
     ) -> "Renderer":
         guru.info(f"Loading checkpoint from {path}")
-        ckpt = torch.load(path)
+        ckpt = torch.load(path, weights_only=False)  # a trained checkpoint holds numpy learning rates (LambdaLR)
         state_dict = ckpt["model"]
         model = SceneModel.init_from_state_dict(state_dict)
         model = model.to(device)
+        if structure_path is not None and model.stem_tree is None and model.berries is not None and scene_norm_dict is not None:
+            norm_proxy = SimpleNamespace(
+                transform=scene_norm_dict["transfm"],
+                scale=float(scene_norm_dict["scale"]),
+            )
+            with torch.no_grad():
+                all_ts = torch.arange(model.berries.num_frames, device=device)
+                stage2_motion = model.berries.transforms(all_ts).detach()
+            model.stem_tree = StemTree.init_from_structure_npz(structure_path, norm_proxy, model.berries, device=device)
+            model.berries.set_residuals_for_fk(stage2_motion, model.stem_tree)
         renderer = Renderer(model, device, *args, **kwargs)
         renderer.global_step = ckpt.get("global_step", 0)
         renderer.epoch = ckpt.get("epoch", 0)
@@ -143,6 +156,8 @@ class Renderer:
             return np.full((img_wh[1], img_wh[0], 3), 255, dtype=np.uint8)
 
         W, H = img_wh
+        if self.viewer.hides_splats():
+            return np.full((H, W, 3), 245, dtype=np.uint8)
 
         focal = 0.5 * H / np.tan(0.5 * camera_state.fov).item()
         K = torch.tensor(
@@ -160,6 +175,9 @@ class Renderer:
         self.model.training = False
 
         # Get rendering mode options from viewer
+        berries_only = self.viewer.berries_only()
+        stems_only = self.viewer.stems_only()
+        show_inferred = self.viewer.show_inferred()
         fg_only = self.viewer._fg_only_checkbox.value
         visible_only = self.viewer._visible_only_checkbox.value
         invisible_only = self.viewer._invisible_only_checkbox.value
@@ -169,12 +187,18 @@ class Renderer:
 
         # Create filter mask for visibility filtering
         filter_mask = None
-        if (visible_only or invisible_only) and t is not None:
+        if (visible_only or invisible_only) and t is not None and not berries_only and not stems_only:
             # visibility filtering only makes sense when we have a specific time t
             # and when we have visibility information (fg gaussians only)
             if self.model.fg.visibilities is not None:
-                # Get visibility at time t [G]
-                vis_at_t = self.model.fg.visibilities[:, t] > 0.5
+                # Get visibility at time t [G], the berry Gaussians included
+                visibilities = self.model.fg.visibilities
+                if self.model.berry_gaussians is not None:
+                    b_vis = getattr(self.model.berry_gaussians, "visibilities", None)
+                    if b_vis is None:
+                        b_vis = torch.ones((self.model.num_berry_gaussians, self.model.num_frames), device=self.device)
+                    visibilities = torch.cat([visibilities, b_vis])
+                vis_at_t = visibilities[:, t] > 0.5
 
                 # If both are checked, invisible_only takes priority
                 if invisible_only:
@@ -193,10 +217,11 @@ class Renderer:
                     filter_mask = all_mask
 
         img = self.model.render(
-            t, w2c[None], K[None], img_wh, fg_only=fg_only, filter_mask=filter_mask,
-            show_nodes=show_nodes
+            t, w2c[None], K[None], img_wh, fg_only=fg_only, berries_only=berries_only,
+            stems_only=stems_only, show_inferred=show_inferred, filter_mask=filter_mask, show_nodes=show_nodes
         )["img"][0]
 
+        img = torch.clamp(img, min=0.0, max=1.0)
         img = (img.cpu().numpy() * 255.0).astype(np.uint8)
 
         # Add viewpoint visualization if enabled
@@ -214,10 +239,15 @@ class Renderer:
                 sampled_means = fg_means
 
             # Transform to current time if t is not None
-            if t is not None:
-                transfms = self.model.motion_tree.compute_transforms_from_nodes(
-                    torch.tensor([t], device=self.device), sampled_means
-                )
+            if t is not None and num_fg > 0:
+                if self.model.motion_tree is not None:
+                    transfms = self.model.motion_tree.compute_transforms_from_nodes(
+                        torch.tensor([t], device=self.device), sampled_means
+                    )
+                else:
+                    transfms = self.model.berries.compute_stem_transforms(
+                        torch.tensor([t], device=self.device), sampled_means, stem_tree=self.model.stem_tree
+                    )
                 # Apply transformation: [N, 1, 4, 4] x [N, 4] -> [N, 1, 3]
                 sampled_means = torch.einsum(
                     "nij,nj->ni",

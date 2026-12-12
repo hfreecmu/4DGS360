@@ -787,13 +787,18 @@ class Validator:
         bool_mask = batch0["masks"] > 0.5
         img_wh = img.shape[-2::-1]
         
-        node_positions_cano = self.model.motion_tree.motion_nodes[0].get_positions()
-
-        transfms = self.model.motion_tree.compute_node_world_transforms(torch.tensor([i for i in range(num_frames)]), level=0)
-
-        node_positions_cano = node_positions_cano.unsqueeze(-2)
-        transfms = rt_to_mat4(transfms[..., :3, :3], transfms[..., :3, -1])
-        node_positions_cano = transform_rigid(homogenize_points(node_positions_cano), transfms)
+        if self.model.motion_tree is not None:
+            node_positions_cano = self.model.motion_tree.motion_nodes[0].get_positions()
+            transfms = self.model.motion_tree.compute_node_world_transforms(torch.tensor([i for i in range(num_frames)]), level=0)
+            node_positions_cano = node_positions_cano.unsqueeze(-2)
+            transfms = rt_to_mat4(transfms[..., :3, :3], transfms[..., :3, -1])
+            node_positions_cano = transform_rigid(homogenize_points(node_positions_cano), transfms)
+        elif self.model.berries is not None:
+            all_ts = torch.arange(num_frames, device=self.device)
+            _, c_all = self.model.berries.world_poses(all_ts)
+            node_positions_cano = homogenize_points(c_all)
+        else:
+            return
         for batch in tqdm(
             self.train_loader, desc="Rendering 2d node video", leave=False
         ):

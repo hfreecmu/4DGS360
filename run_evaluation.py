@@ -47,7 +47,7 @@ def main(cfg: TrainConfig):
     # if checkpoint exists
     ckpt_path = cfg.ckpt_path
     guru.info(f"Loading checkpoint from {ckpt_path}")
-    ckpt = torch.load(ckpt_path)
+    ckpt = torch.load(ckpt_path, weights_only=False)  # a trained checkpoint holds numpy learning rates (LambdaLR)
     state_dict = ckpt["model"]
     model = SceneModel.init_from_state_dict(state_dict)
     model = model.to(device)

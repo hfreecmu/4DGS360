@@ -13,6 +13,14 @@ from lpips import LPIPS
 from torch import nn
 from torch.utils.tensorboard import SummaryWriter  # type: ignore
 
+from flow3d.berries import (
+    BerrySurfels,
+    berry_id_ownership_loss,
+    berry_interior_repulsion_loss,
+    berry_regularization_losses,
+    sample_rademacher_codes,
+    spawn_stage2_stem_gaussians,
+)
 from flow3d.configs import LossesConfig, OptimizerConfig, SceneLRConfig
 from flow3d.loss_utils import (
     compute_gradient_loss,
@@ -27,6 +35,7 @@ from flow3d.loss_utils import (
 from flow3d.init_utils import knn_weighted_sampling
 from flow3d.metrics import PCK, mLPIPS, mPSNR, mSSIM
 from flow3d.scene_model import SceneModel
+from flow3d.structure import StemSurfels
 from flow3d.transforms import homogenize_points, transform_rigid, rt_to_mat4
 from flow3d.vis.utils import get_server
 from flow3d.vis.viewer import DynamicViewer
@@ -51,8 +60,10 @@ class Trainer:
         validate_every: int = 500,
         validate_video_every: int = 1000,
         validate_viewer_assets_every: int = 100,
+        train_dataset=None,
     ):
         self.device = device
+        self.train_dataset = train_dataset
         self.log_every = log_every
         self.checkpoint_every = checkpoint_every
         self.validate_every = validate_every
@@ -91,7 +102,7 @@ class Trainer:
         if port is not None:
             server = get_server(port=port)
             self.viewer = DynamicViewer(
-                server, self.render_fn, model.num_frames, work_dir, mode="training"
+                server, self.render_fn, model.num_frames, work_dir, mode="training", model=model
             )
 
         # metrics
@@ -130,7 +141,7 @@ class Trainer:
         path: str, device: torch.device, *args, **kwargs
     ) -> tuple["Trainer", int]:
         guru.info(f"Loading checkpoint from {path}")
-        ckpt = torch.load(path)
+        ckpt = torch.load(path, weights_only=False)  # a trained checkpoint holds numpy learning rates (LambdaLR)
         state_dict = ckpt["model"]
 
         model = SceneModel.init_from_state_dict(state_dict)
@@ -156,6 +167,8 @@ class Trainer:
     @torch.inference_mode()
     def render_fn(self, camera_state: CameraState, img_wh: tuple[int, int]):
         W, H = img_wh
+        if self.viewer is not None and self.viewer.hides_splats():
+            return np.full((H, W, 3), 245, dtype=np.uint8)
 
         focal = 0.5 * H / np.tan(0.5 * camera_state.fov).item()
         K = torch.tensor(
@@ -166,14 +179,31 @@ class Trainer:
             torch.from_numpy(camera_state.c2w.astype(np.float32)).to(self.device)
         )
         t = 0
+        fg_only = False
+        berries_only = False
+        stems_only = False
+        show_nodes = False
         if self.viewer is not None:
             t = (
                 int(self.viewer._playback_guis[0].value)
                 if not self.viewer._canonical_checkbox.value
                 else None
             )
+            fg_only = self.viewer._fg_only_checkbox.value
+            berries_only = self.viewer.berries_only()
+            stems_only = self.viewer.stems_only()
+            show_nodes = self.viewer._show_nodes_checkbox.value
         self.model.training = False
-        img = self.model.render(t, w2c[None], K[None], img_wh)["img"][0]
+        img = self.model.render(
+            t,
+            w2c[None],
+            K[None],
+            img_wh,
+            fg_only=fg_only,
+            berries_only=berries_only,
+            stems_only=stems_only,
+            show_nodes=show_nodes,
+        )["img"][0]
         img = torch.clamp(img, min=0., max=1.)
         return (img.cpu().numpy() * 255.0).astype(np.uint8)
 
@@ -192,16 +222,32 @@ class Trainer:
             ipdb.set_trace()
         loss.backward()
 
-
-        for opt in self.optimizers.values():
+        freeze_berries = (
+            self.model.berries is not None
+            and self.model.stem_tree is None
+            and self.global_step < self.optim_cfg.berry_geom_warmup_steps
+        )
+        for name, opt in self.optimizers.items():
+            if freeze_berries and name.startswith("berries."):
+                opt.zero_grad(set_to_none=True)
+                continue
             opt.step()
             opt.zero_grad(set_to_none=True)
-        for sched in self.schedulers.values():
+        for name, sched in self.schedulers.items():
+            if freeze_berries and name.startswith("berries."):
+                continue
             sched.step()
-
 
         self.log_dict(stats)
         self.global_step += 1
+        if (
+            self.model.berries is not None
+            and self.model.stem_tree is None
+            and self.global_step == self.optim_cfg.berry_stage2_step
+            and self.model.fg.num_gaussians == 0
+            and self.train_dataset is not None
+        ):
+            self._spawn_stage2_stems()
         self.run_control_steps()
 
         # Debug node visibility if enabled
@@ -214,6 +260,8 @@ class Trainer:
             self.viewer.state.num_train_rays_per_sec = num_rays_per_sec
             if self.viewer.mode == "training":
                 self.viewer.update(self.global_step, num_rays_per_step)
+                if self.viewer.showing_ellipsoids() and self.global_step % 25 == 0:
+                    self.viewer.update_berry_ellipsoids(force=True)
 
         if self.global_step % self.checkpoint_every == 0:
             self.save_checkpoint(f"{self.work_dir}/checkpoints/last.ckpt")
@@ -221,6 +269,8 @@ class Trainer:
         return loss.item()
 
     def compute_losses(self, batch):
+        if self.model.berries is not None:
+            return self._compute_berry_losses(batch)
         self.model.training = True
         B = batch["imgs"].shape[0]
         W, H = img_wh = batch["imgs"].shape[2:0:-1]
@@ -632,23 +682,29 @@ class Trainer:
 
         # Constrain the std of scales.
         # Apply visibility-based weighting if available
-        if self.model.fg.visibilities is not None and B > 0:
+        fg_scales = self.model.fg.params["scales"]
+        fg_visibilities = self.model.fg.visibilities
+        if self.model.berry_gaussians is not None:
+            fg_scales = torch.cat([fg_scales, self.model.berry_gaussians.params["scales"]])
+            if fg_visibilities is not None:
+                fg_visibilities = torch.cat([fg_visibilities, self.model.berry_gaussians.visibilities])
+        if fg_visibilities is not None and B > 0:
             # Get visibility for current batch frames [B, G]
-            fg_vis_batch = self.model.fg.visibilities[:, ts].T  # [G, B] -> [B, G]
+            fg_vis_batch = fg_visibilities[:, ts].T  # [G, B] -> [B, G]
             # Average visibility across batch
             fg_vis_weight = fg_vis_batch.mean(dim=0)  # [G]
             # Apply invisible_weight: visible=1.0, invisible=invisible_weight
             invisible_weight = self.losses_cfg.invisible_weight if hasattr(self.losses_cfg, 'invisible_weight') else 0.5
             fg_vis_weight = fg_vis_weight + (1 - fg_vis_weight) * invisible_weight
             # Compute weighted scale variance
-            scale_var_per_gaussian = torch.var(self.model.fg.params["scales"], dim=-1)  # [G]
+            scale_var_per_gaussian = torch.var(fg_scales, dim=-1)  # [G]
             weighted_scale_var = (scale_var_per_gaussian * fg_vis_weight).sum() / (fg_vis_weight.sum() + 1e-8)
             loss += self.losses_cfg.w_scale_var * torch.nan_to_num(weighted_scale_var, nan=0.0)
         else:
             # Fallback to original behavior if visibilities not available
             loss += (
                 self.losses_cfg.w_scale_var
-                * torch.nan_to_num(torch.var(self.model.fg.params["scales"], dim=-1).mean(), nan=0.0)
+                * torch.nan_to_num(torch.var(fg_scales, dim=-1).mean(), nan=0.0)
             )
         if self.model.bg is not None:
             loss += (
@@ -708,6 +764,309 @@ class Trainer:
 
         return loss, stats, num_rays_per_step, num_rays_per_sec
 
+    def _compute_berry_losses(self, batch):
+        self.model.training = True
+        B = batch["imgs"].shape[0]
+        W, H = img_wh = batch["imgs"].shape[2:0:-1]
+        N = batch["target_ts"][0].shape[0]
+        cfg = self.losses_cfg
+
+        ts = batch["ts"]
+        w2cs = batch["w2cs"]
+        Ks = batch["Ks"]
+        imgs = batch["imgs"]
+        valid_masks = batch.get("valid_masks", torch.ones_like(imgs[..., 0]))
+        masks = batch["masks"] * valid_masks
+        depths = batch["depths"]
+        berry_ids = batch.get("berry_ids", None)
+
+        query_tracks_2d = batch["query_tracks_2d"]
+        target_ts = batch["target_ts"]
+        target_w2cs = batch["target_w2cs"]
+        target_Ks = batch["target_Ks"]
+        target_tracks_2d = batch["target_tracks_2d"]
+        target_visibles = batch["target_visibles"]
+        target_confidences = batch["target_confidences"]
+
+        _tic = time.time()
+        means, quats, berry_normals, berry_scales = self.model.compute_poses_all(ts, return_berry_extras=True)
+        device = means.device
+        means = means.transpose(0, 1)
+        quats = quats.transpose(0, 1)
+        berry_normals = berry_normals.transpose(0, 1)
+
+        use_tracks = cfg.w_berry_track > 0
+        if use_tracks:
+            target_ts_vec = torch.cat(target_ts)
+            target_means, _ = self.model.compute_poses_all(target_ts_vec)
+            target_mean_list = target_means.transpose(0, 1).split(N)
+        else:
+            target_ts_vec = None
+            target_mean_list = [None] * B
+
+        use_berry_id = berry_ids is not None and cfg.w_berry_id > 0
+        id_codes = (
+            sample_rademacher_codes(self.model.berries.num_berries, cfg.berry_id_dim, device)
+            if use_berry_id
+            else None
+        )
+
+        rendered_all = []
+        self._batched_xys = []
+        self._batched_radii = []
+        self._batched_img_wh = []
+        for i in range(B):
+            bg_color = torch.ones(1, 3, device=device)
+            rendered = self.model.render(
+                ts[i].item(),
+                w2cs[None, i],
+                Ks[None, i],
+                img_wh,
+                target_ts=target_ts[i] if use_tracks else None,
+                target_w2cs=target_w2cs[i] if use_tracks else None,
+                bg_color=bg_color,
+                means=means[i],
+                quats=quats[i],
+                target_means=target_mean_list[i].transpose(0, 1) if use_tracks else None,
+                berry_normals=berry_normals[i],
+                berry_scales=berry_scales,
+                berry_id_codes=id_codes,
+                return_depth=self.model.has_bg and cfg.w_berry_depth_bg > 0,
+                return_mask=self.model.has_bg,
+            )
+            rendered_all.append(rendered)
+            if (
+                self.model._current_xys is not None
+                and self.model._current_radii is not None
+                and self.model._current_img_wh is not None
+            ):
+                self._batched_xys.append(self.model._current_xys)
+                self._batched_radii.append(self.model._current_radii)
+                self._batched_img_wh.append(self.model._current_img_wh)
+
+        num_rays_per_step = H * W * B
+        num_rays_per_sec = num_rays_per_step / max(time.time() - _tic, 1e-6)
+        rendered_all = {
+            key: (
+                torch.cat([d[key] for d in rendered_all], dim=0)
+                if rendered_all[0][key] is not None
+                else None
+            )
+            for key in rendered_all[0]
+        }
+
+        rendered_imgs = rendered_all["img"]
+        bg_eval = (1.0 - masks) * valid_masks
+        cl_collar = (F.max_pool2d(masks[:, None], kernel_size=25, stride=1, padding=12)[:, 0] > 0.5).float() * valid_masks
+
+        # 1. Cluster-normalized FG RGB L1 + tight-bbox SSIM (hand/ignore pixels masked identically so zero grad)
+        l1_fg = ((rendered_imgs - imgs).abs() * cl_collar[..., None]).sum() / (3.0 * cl_collar.sum() + 1e-6)
+        ssim_terms = []
+        for i in range(B):
+            ys, xs = torch.where(cl_collar[i] > 0.5)
+            if ys.numel() < 64:
+                continue
+            y0, y1 = max(0, int(ys.min().item()) - 4), min(H, int(ys.max().item()) + 5)
+            x0, x1 = max(0, int(xs.min().item()) - 4), min(W, int(xs.max().item()) + 5)
+            if y1 - y0 < 16 or x1 - x0 < 16:
+                continue
+            vm = valid_masks[i, y0:y1, x0:x1, None]
+            p_crop = rendered_imgs[i, y0:y1, x0:x1] * vm + (1.0 - vm)
+            g_crop = imgs[i, y0:y1, x0:x1] * vm + (1.0 - vm)
+            ssim_val = fused_ssim(
+                p_crop.permute(2, 0, 1)[None].contiguous(),
+                g_crop.permute(2, 0, 1)[None].contiguous(),
+                padding="valid",
+            )
+            ssim_terms.append(1.0 - ssim_val)
+        ssim_fg = torch.stack(ssim_terms).mean() if ssim_terms else l1_fg.new_tensor(0.0)
+        rgb_fg_loss = 0.8 * l1_fg + 0.2 * ssim_fg
+
+        # 2. Clean static BG RGB + weak BG depth (strictly excluding cluster AND hand/arm)
+        if self.model.has_bg and cfg.w_berry_rgb_bg > 0:
+            l1_bg = ((rendered_imgs - imgs).abs() * bg_eval[..., None]).sum() / (3.0 * bg_eval.sum() + 1e-6)
+            p_bg = rendered_imgs * bg_eval[..., None]
+            g_bg = imgs * bg_eval[..., None]
+            ssim_bg = 1.0 - fused_ssim(p_bg.permute(0, 3, 1, 2).contiguous(), g_bg.permute(0, 3, 1, 2).contiguous(), padding="valid")
+            rgb_bg_loss = 0.8 * l1_bg + 0.2 * ssim_bg
+        else:
+            rgb_bg_loss = l1_fg.new_tensor(0.0)
+
+        if self.model.has_bg and cfg.w_berry_depth_bg > 0 and "depth" in rendered_all:
+            pred_disp = 1.0 / (rendered_all["depth"] + 1e-5)
+            tgt_disp = 1.0 / (depths[..., None] + 1e-5)
+            depth_bg_mask = bg_eval * (depths > 0).float()
+            depth_bg_loss = masked_l1_loss(pred_disp, tgt_disp, mask=depth_bg_mask[..., None], quantile=0.95)
+        else:
+            depth_bg_loss = l1_fg.new_tensor(0.0)
+
+        # 3. Per-berry instance ownership loss (unbiased Rademacher feature matching on labeled valid pixels)
+        if use_berry_id:
+            berry_id_loss = berry_id_ownership_loss(rendered_all["berry_id"], berry_ids, valid_masks, id_codes)
+        else:
+            berry_id_loss = l1_fg.new_tensor(0.0)
+
+        # 4. Outer silhouette (no hand carving) + Stage-2 interior coverage + valid-pixel opacity
+        fg_alpha = rendered_all["mask"][..., 0] if "mask" in rendered_all else rendered_all["acc"][..., 0]
+        ext_ring = (F.max_pool2d(masks[:, None], kernel_size=49, stride=1, padding=24)[:, 0] > 0.5).float() * bg_eval
+        sil_out_loss = (
+            (fg_alpha * ext_ring).sum() / (ext_ring.sum() + 1e-6)
+            + (fg_alpha * bg_eval).sum() / (bg_eval.sum() + 1e-6)
+        )
+        if (self.model.fg.num_gaussians > 0 or self.model.num_stem_gaussians > 0) and cfg.w_berry_sil_in_stage2 > 0:
+            sil_in_loss = ((1.0 - fg_alpha).clamp_min(0.0) * masks).sum() / (masks.sum() + 1e-6)
+        else:
+            sil_in_loss = l1_fg.new_tensor(0.0)
+        acc_loss = (((rendered_all["acc"][..., 0] - 1.0) ** 2) * valid_masks).sum() / (valid_masks.sum() + 1e-6)
+
+        # 5. BootsTAPIR 2D tracks on valid cluster pixels
+        if use_tracks:
+            frame_intervals = (ts.repeat_interleave(N) - target_ts_vec).abs()
+            w_interval = torch.exp(-2.0 * frame_intervals / self.model.num_frames)
+            tracks_2d = torch.cat([x.reshape(-1, 2) for x in target_tracks_2d], dim=0)
+            visibles = torch.cat([x.reshape(-1) for x in target_visibles], dim=0)
+            confidences = torch.cat([x.reshape(-1) for x in target_confidences], dim=0)
+            track_weights = confidences[..., None] * w_interval
+
+            pred_tracks_3d = rendered_all["tracks_3d"].permute(0, 3, 1, 2, 4).reshape(-1, H * W, 3)
+            pred_tracks_2d = torch.einsum("bij,bpj->bpi", torch.cat(target_Ks), pred_tracks_3d)
+            mapped_depth = torch.clamp(pred_tracks_2d[..., 2:], min=1e-6)
+            pred_tracks_2d = pred_tracks_2d[..., :2] / mapped_depth
+
+            masks_flatten = torch.zeros_like(masks)
+            query_on_cluster = []
+            for i in range(B):
+                qpx = query_tracks_2d[i].to(torch.int64)
+                qpx_x = qpx[:, 0].clamp(0, W - 1)
+                qpx_y = qpx[:, 1].clamp(0, H - 1)
+                masks_flatten[i, qpx_y, qpx_x] = 1.0
+                on_cl = masks[i, qpx_y, qpx_x] > 0.5
+                query_on_cluster.append(on_cl[None].expand(N, -1).reshape(-1))
+            masks_flatten = masks_flatten.reshape(-1, H * W).tile(1, N).reshape(-1, H * W) > 0.5
+            vis_cl = visibles & torch.cat(query_on_cluster, dim=0)
+            if vis_cl.sum() > 0:
+                track_2d_loss = (
+                    masked_l1_loss(
+                        pred_tracks_2d[masks_flatten][vis_cl],
+                        tracks_2d[vis_cl],
+                        mask=track_weights[vis_cl],
+                        quantile=0.95,
+                    )
+                    / max(H, W)
+                )
+            else:
+                track_2d_loss = l1_fg.new_tensor(0.0)
+        else:
+            track_2d_loss = l1_fg.new_tensor(0.0)
+
+        # 6. Physical, geometric, motion, surfel, lighting, and Stage-2 stem repulsion regularizers
+        reg = berry_regularization_losses(self.model, ts)
+        stem_repel_loss = berry_interior_repulsion_loss(self.model.berries, self.model.fg.params["means"])
+
+        scale_var_loss = l1_fg.new_tensor(0.0)
+        if self.model.fg.num_gaussians > 0:
+            scale_var_loss = scale_var_loss + torch.nan_to_num(torch.var(self.model.fg.params["scales"], dim=-1).mean(), nan=0.0)
+        if self.model.bg is not None:
+            scale_var_loss = scale_var_loss + torch.nan_to_num(torch.var(self.model.bg.params["scales"], dim=-1).mean(), nan=0.0)
+
+        loss = (
+            cfg.w_berry_rgb_fg * rgb_fg_loss
+            + cfg.w_berry_rgb_bg * rgb_bg_loss
+            + cfg.w_berry_depth_bg * depth_bg_loss
+            + cfg.w_berry_id * berry_id_loss
+            + cfg.w_berry_sil_out * sil_out_loss
+            + cfg.w_berry_sil_in_stage2 * sil_in_loss
+            + cfg.w_berry_acc * acc_loss
+            + cfg.w_berry_track * track_2d_loss
+            + cfg.w_berry_coll * reg["coll"]
+            + cfg.w_berry_aspect * reg["aspect"]
+            + cfg.w_berry_anchor * reg["anchor"]
+            + cfg.w_berry_smooth_world * reg["smooth_world"]
+            + cfg.w_berry_smooth_bases * reg["smooth_bases"]
+            + cfg.w_berry_smooth_res * reg["smooth_res"]
+            + cfg.w_berry_offset * reg["small_res"]
+            + cfg.w_berry_arap * reg["arap"]
+            + cfg.w_surfel_color * reg["surfel_color"]
+            + cfg.w_surfel_geom * reg["surfel_geom"]
+            + cfg.w_berry_light * reg["light_reg"]
+            + cfg.w_stem_repel * stem_repel_loss
+            + cfg.w_scale_var * scale_var_loss
+        )
+        tree_reg = None
+        if self.model.stem_tree is not None:
+            tree_reg = self.model.stem_tree.regularization_losses(self.model.berries, ts)
+            loss = (
+                loss
+                + cfg.w_tree_bend * tree_reg["bend"]
+                + cfg.w_tree_smooth * tree_reg["smooth"]
+                + cfg.w_tree_anchor * tree_reg["anchor"]
+                + cfg.w_tree_clearance * tree_reg["clearance"]
+                + cfg.w_tree_res_reg * reg["small_res"]
+            )
+            if self.model.stem_gaussians is not None and cfg.w_stem_surfel_op > 0:
+                loss = loss + cfg.w_stem_surfel_op * self.model.stem_gaussians.get_opacities().mean()
+
+        stats = {
+            "train/loss": loss.item(),
+            "train/rgb_fg_loss": rgb_fg_loss.item(),
+            "train/rgb_bg_loss": rgb_bg_loss.item(),
+            "train/depth_bg_loss": depth_bg_loss.item(),
+            "train/berry_id_loss": berry_id_loss.item(),
+            "train/sil_out_loss": sil_out_loss.item(),
+            "train/tree_bend": tree_reg["bend"].item() if tree_reg is not None else 0.0,
+            "train/tree_clear": tree_reg["clearance"].item() if tree_reg is not None else 0.0,
+            "train/tree_res": reg["small_res"].item(),
+            "train/sil_in_loss": sil_in_loss.item(),
+            "train/track_2d_loss": track_2d_loss.item(),
+            "train/berry_coll_loss": reg["coll"].item(),
+            "train/berry_aspect_loss": reg["aspect"].item(),
+            "train/berry_anchor_loss": reg["anchor"].item(),
+            "train/berry_smooth_world": reg["smooth_world"].item(),
+            "train/berry_arap_loss": reg["arap"].item(),
+            "train/surfel_color_loss": reg["surfel_color"].item(),
+            "train/stem_repel_loss": stem_repel_loss.item(),
+            "train/num_gaussians": self.model.num_gaussians,
+            "train/num_fg_generic": self.model.fg.num_gaussians,
+            "train/num_berry_gaussians": self.model.num_berry_gaussians,
+            "train/num_bg_gaussians": self.model.num_bg_gaussians,
+            "train/num_rays_per_sec": num_rays_per_sec,
+            "train/num_rays_per_step": float(num_rays_per_step),
+        }
+        with torch.no_grad():
+            fg_psnr = self.fg_psnr_metric(rendered_imgs.clamp(0.0, 1.0), imgs, masks)
+            bg_psnr = self.bg_psnr_metric(rendered_imgs.clamp(0.0, 1.0), imgs, bg_eval)
+            self.fg_psnr_metric.reset()
+            self.bg_psnr_metric.reset()
+            stats["train/fg_psnr"] = fg_psnr
+            stats["train/bg_psnr"] = bg_psnr
+
+        return loss, stats, num_rays_per_step, num_rays_per_sec
+
+    @torch.no_grad()
+    def _spawn_stage2_stems(self):
+        spawned = spawn_stage2_stem_gaussians(
+            self.model,
+            self.train_dataset,
+            max_points=self.optim_cfg.berry_stage2_max_stems,
+            device=self.device,
+        )
+        if spawned is None:
+            return
+        n_new = spawned["means"].shape[0]
+        lr_fg = asdict(self.lr_cfg)["fg"]
+        for k, tensor in spawned.items():
+            p_new = nn.Parameter(tensor.to(self.device))
+            self.model.fg.params[k] = p_new
+            full_name = f"fg.params.{k}"
+            lr = lr_fg[k]
+            opt = torch.optim.Adam([{"params": p_new, "lr": lr, "name": full_name}])
+            self.optimizers[full_name] = opt
+            self.schedulers[full_name] = torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.0)
+        for stat_k, stat_v in self.running_stats.items():
+            pad = torch.zeros(n_new, device=stat_v.device, dtype=stat_v.dtype)
+            self.running_stats[stat_k] = torch.cat([pad, stat_v], dim=0)
+        guru.info(f"Stage 2 active: spawned {n_new} outside-berry stem/residual FG Gaussians")
+
     def log_dict(self, stats: dict):
         # Separate images from scalar metrics
         scalar_stats = {}
@@ -764,22 +1123,32 @@ class Trainer:
                 self._densify_control_step(global_step)
             if global_step % self.reset_opacity_every > min(3 * num_frames, 1000):
                 self._cull_control_step(global_step)
-            if global_step % self.reset_opacity_every == 0:
+            allow_reset = (
+                self.model.berries is None
+                or (self.model.stem_tree is None and global_step < cfg.berry_bg_stop_control_step)
+            )
+            if allow_reset and global_step % self.reset_opacity_every == 0:
                 self._reset_opacity_control_step()
 
-            if (global_step >= 3 * cfg.warmup_steps
-                and global_step% cfg.node_gaussian_densify_steps ==0 
-                and global_step <= (cfg.warmup_steps + cfg.node_gaussian_densify_times * cfg.node_gaussian_densify_steps)):
-                self._densify_node_step_with_gaussian(num_sample=20)
+            if self.model.motion_tree is not None:
+                # level-0 node changes
+                densify_nodes_gaussian = (global_step >= 3 * cfg.warmup_steps
+                    and global_step% cfg.node_gaussian_densify_steps ==0
+                    and global_step <= (cfg.warmup_steps + cfg.node_gaussian_densify_times * cfg.node_gaussian_densify_steps))
+                densify_nodes_grad = (cfg.start_grad_densify_steps <= global_step
+                    and global_step <= cfg.stop_node_grad_densify
+                    and global_step % cfg.node_grad_densify_steps == 0)
+                deepen = global_step == cfg.start_second_level
 
-            if (cfg.start_grad_densify_steps <= global_step
-                and global_step <= cfg.stop_node_grad_densify
-                and global_step % cfg.node_grad_densify_steps == 0):
-                self._densify_node_control_step(global_step)
+                if densify_nodes_gaussian:
+                    self._densify_node_step_with_gaussian(num_sample=20)
 
-            if global_step == cfg.start_second_level:
-                self._cull_node_step(threshold=30)
-                self._deepen_motion_tree()
+                if densify_nodes_grad:
+                    self._densify_node_control_step(global_step)
+
+                if deepen:
+                    self._cull_node_step(threshold=30)
+                    self._deepen_motion_tree()
 
 
             # Reset stats after every control.
@@ -787,9 +1156,12 @@ class Trainer:
                 self.running_stats[k].zero_()
 
     def _deepen_motion_tree(self):
-        # deepen motion tree
+        # deepen motion tree, from the generic fg Gaussians only; berry runs keep the level-0 nodes that get no
+        # children (berries hang on level 0)
         gaussian_means = self.model.fg.params["means"]
-        parent_indices_to_remove = self.model.motion_tree.deepen(gaussian_means)
+        parent_indices_to_remove = self.model.motion_tree.deepen(
+            gaussian_means, keep_childless=self.model.berries is not None
+        )
         parent_level = self.model.motion_tree.leaf_level - 1
 
         # get cull mask
@@ -874,14 +1246,15 @@ class Trainer:
             "vis_count"
         ].clamp_min(1)
         grad = grad[:self.model.num_fg_gaussians]
-        nn_idx, nn_weight = self.model.motion_tree.compute_knn_nodes(self.model.fg.params["means"], k=3, no_softmax=True, level=level)  #[G, K]
+        fg_means = self.model.compute_poses_fg(None)[0][:, 0]  # the berry Gaussians included
+        nn_idx, nn_weight = self.model.motion_tree.compute_knn_nodes(fg_means, k=3, no_softmax=True, level=level)  #[G, K]
         node_importance = torch.zeros_like(self.model.motion_tree.motion_nodes[level].get_positions()[:, 0])
         node_edge_count = torch.zeros_like(self.model.motion_tree.motion_nodes[level].get_positions()[:, 0])
         avg_affected_x = torch.zeros_like(self.model.motion_tree.motion_nodes[level].get_positions())
         node_importance.index_add_(dim=0, index=nn_idx.view(-1), source=(nn_weight * grad[:, None]).view(-1))
         node_edge_count.index_add_(dim=0, index=nn_idx.view(-1), source=nn_weight.view(-1))
         avg_x = (nn_weight * grad[:, None]).view(-1, 1) #[G, K]
-        avg_x = avg_x * self.model.fg.params["means"][:,None].expand(*nn_weight.shape, 3).reshape(-1, 3) #[GK, 3]
+        avg_x = avg_x * fg_means[:,None].expand(*nn_weight.shape, 3).reshape(-1, 3) #[GK, 3]
         avg_affected_x.index_add_(dim=0, index=nn_idx.view(-1), source=avg_x)
         avg_affected_x = avg_affected_x / node_importance[:, None]
         node_importance = node_importance / (node_edge_count + 1e-7)
@@ -962,58 +1335,54 @@ class Trainer:
         should_split = is_grad_too_high & (is_scale_too_big | is_radius_too_big)
         should_dup = is_grad_too_high & ~is_scale_too_big
 
-        num_fg = self.model.num_fg_gaussians
-        should_fg_split = should_split[:num_fg]
-        num_fg_splits = int(should_fg_split.sum().item())
-        should_fg_dup = should_dup[:num_fg]
-        num_fg_dups = int(should_fg_dup.sum().item())
-
-        should_bg_split = should_split[num_fg:]
-        num_bg_splits = int(should_bg_split.sum().item())
-        should_bg_dup = should_dup[num_fg:]
-        num_bg_dups = int(should_bg_dup.sum().item())
-
-        fg_param_map = self.model.fg.densify_params(should_fg_split, should_fg_dup)
-        for param_name, new_params in fg_param_map.items():
-            full_param_name = f"fg.params.{param_name}"
-            optimizer = self.optimizers[full_param_name]
-            dup_in_optim(
-                optimizer,
-                [new_params],
-                should_fg_split,
-                num_fg_splits * 2 + num_fg_dups,
+        # per Gaussian set, in render order ([generic fg | berry | bg]); BerrySurfels are fixed surface atlases
+        parts = self.model.gaussian_parts()
+        sizes = [part.num_gaussians for _, part in parts]
+        should_splits = list(should_split.split(sizes))
+        should_dups = list(should_dup.split(sizes))
+        for idx_p, ((part_name, part), part_split, part_dup) in enumerate(zip(parts, should_splits, should_dups)):
+            stop_bg = (
+                self.model.berries is not None
+                and part_name == "bg"
+                and (self.model.stem_tree is not None or global_step >= cfg.berry_bg_stop_control_step)
             )
-
-        if self.model.bg is not None:
-            bg_param_map = self.model.bg.densify_params(should_bg_split, should_bg_dup)
-            for param_name, new_params in bg_param_map.items():
-                full_param_name = f"bg.params.{param_name}"
+            cap_stems = (
+                self.model.berries is not None
+                and part_name == "fg"
+                and part.num_gaussians >= cfg.berry_max_stems_cap
+            )
+            if isinstance(part, (BerrySurfels, StemSurfels)) or part.num_gaussians == 0 or stop_bg or cap_stems:
+                should_splits[idx_p] = torch.zeros_like(part_split)
+                should_dups[idx_p] = torch.zeros_like(part_dup)
+                continue
+            if not part_split.any() and not part_dup.any():
+                continue
+            param_map = part.densify_params(part_split, part_dup)
+            for param_name, new_params in param_map.items():
+                full_param_name = f"{part_name}.params.{param_name}"
                 optimizer = self.optimizers[full_param_name]
                 dup_in_optim(
                     optimizer,
                     [new_params],
-                    should_bg_split,
-                    num_bg_splits * 2 + num_bg_dups,
+                    part_split,
+                    int(part_split.sum().item()) * 2 + int(part_dup.sum().item()),
                 )
 
         # update running stats
         for k, v in self.running_stats.items():
-            v_fg, v_bg = v[:num_fg], v[num_fg:]
             new_v = torch.cat(
                 [
-                    v_fg[~should_fg_split],
-                    v_fg[should_fg_dup],
-                    v_fg[should_fg_split].repeat(2),
-                    v_bg[~should_bg_split],
-                    v_bg[should_bg_dup],
-                    v_bg[should_bg_split].repeat(2),
+                    torch.cat([v_part[~part_split], v_part[part_dup], v_part[part_split].repeat(2)])
+                    for v_part, part_split, part_dup in zip(v.split(sizes), should_splits, should_dups)
                 ],
                 dim=0,
             )
             self.running_stats[k] = new_v
+        n_split = sum(int(x.sum().item()) for x in should_splits)
+        n_dup = sum(int(x.sum().item()) for x in should_dups)
         guru.info(
-            f"Split {should_split.sum().item()} gaussians, "
-            f"Duplicated {should_dup.sum().item()} gaussians, "
+            f"Split {n_split} gaussians, "
+            f"Duplicated {n_dup} gaussians, "
             f"{self.model.num_gaussians} gaussians left"
         )
 
@@ -1040,28 +1409,33 @@ class Trainer:
                     self.running_stats["max_radii"] > cfg.cull_screen_threshold
                 )
         should_cull = is_opacity_too_small | is_radius_too_big | is_scale_too_big
-        should_fg_cull = should_cull[:num_fg]
-        should_bg_cull = should_cull[num_fg:]
 
-        fg_param_map = self.model.fg.cull_params(should_fg_cull)
-        for param_name, new_params in fg_param_map.items():
-            full_param_name = f"fg.params.{param_name}"
-            optimizer = self.optimizers[full_param_name]
-            remove_from_optim(optimizer, [new_params], should_fg_cull)
-
-        if self.model.bg is not None:
-            bg_param_map = self.model.bg.cull_params(should_bg_cull)
-            for param_name, new_params in bg_param_map.items():
-                full_param_name = f"bg.params.{param_name}"
+        # per Gaussian set, in render order ([generic fg | berry | bg]); never cull BerrySurfels
+        parts = self.model.gaussian_parts()
+        should_culls = list(should_cull.split([part.num_gaussians for _, part in parts]))
+        for idx_p, ((part_name, part), part_cull) in enumerate(zip(parts, should_culls)):
+            stop_bg = (
+                self.model.berries is not None
+                and part_name == "bg"
+                and (self.model.stem_tree is not None or global_step >= cfg.berry_bg_stop_control_step)
+            )
+            if isinstance(part, (BerrySurfels, StemSurfels)) or part.num_gaussians == 0 or stop_bg:
+                should_culls[idx_p] = torch.zeros_like(part_cull)
+                continue
+            if not part_cull.any():
+                continue
+            param_map = part.cull_params(part_cull)
+            for param_name, new_params in param_map.items():
+                full_param_name = f"{part_name}.params.{param_name}"
                 optimizer = self.optimizers[full_param_name]
-                remove_from_optim(optimizer, [new_params], should_bg_cull)
+                remove_from_optim(optimizer, [new_params], part_cull)
 
-        # update running stats
+        should_cull_eff = torch.cat(should_culls, dim=0)
         for k, v in self.running_stats.items():
-            self.running_stats[k] = v[~should_cull]
+            self.running_stats[k] = v[~should_cull_eff]
 
         guru.info(
-            f"Culled {should_cull.sum().item()} gaussians, "
+            f"Culled {should_cull_eff.sum().item()} gaussians, "
             f"{self.model.num_gaussians} gaussians left"
         )
 
@@ -1099,7 +1473,8 @@ class Trainer:
 
         # Compute positions of subsampled Gaussian at subsampled time steps
         sampled_time_steps = torch.tensor([i for i in range(0, self.num_frames, time_interval)])
-        sampled_gaussian_means_cano = self.model.fg.params["means"][::gaussian_interval]
+        # the berry Gaussians included
+        sampled_gaussian_means_cano = self.model.compute_poses_fg(None)[0][::gaussian_interval, 0]
         gaussian_transforms = self.model.motion_tree.compute_transforms_from_nodes(
             sampled_time_steps, sampled_gaussian_means_cano, level=level 
         )
@@ -1186,8 +1561,10 @@ class Trainer:
     def _reset_opacity_control_step(self):
         # Reset gaussian opacities.
         new_val = torch.logit(torch.tensor(0.8 * self.optim_cfg.cull_opacity_threshold))
-        for part in ["fg", "bg"]:
-            part_params = getattr(self.model, part).reset_opacities(new_val)
+        for part, gaussians in self.model.gaussian_parts():
+            if isinstance(gaussians, (BerrySurfels, StemSurfels)) or gaussians.num_gaussians == 0:
+                continue
+            part_params = gaussians.reset_opacities(new_val)
             # Modify optimizer states by new assignment.
             for param_name, new_params in part_params.items():
                 full_param_name = f"{part}.params.{param_name}"
@@ -1331,7 +1708,7 @@ class Trainer:
             lr = lr_dict[part][field]
             optim = torch.optim.Adam([{"params": params, "lr": lr, "name": name}])
 
-            if "scales" in name:
+            if "scales" in name or part in ("berries", "stem_tree"):
                 fnc = functools.partial(_exponential_decay, lr_final=0.1 * lr)
             else:
                 fnc = lambda _, **__: 1.0

@@ -49,6 +49,8 @@ class iPhoneTapip3dDataConfig:
     skip_load_imgs: bool = False
     val_fgonly: bool = False
     val_fgonly_bgwhite: bool = False
+    ignore_masks_dir: str | None = None
+    ignore_dilate_px: int = 6
 
 
 class iPhoneTapip3dDataset(BaseDataset):
@@ -69,6 +71,8 @@ class iPhoneTapip3dDataset(BaseDataset):
         skip_load_imgs: bool = False,
         val_fgonly: bool = False,
         val_fgonly_bgwhite: bool = False,
+        ignore_masks_dir=None,
+        ignore_dilate_px=6,
         **_,
     ):
         super().__init__()
@@ -85,6 +89,10 @@ class iPhoneTapip3dDataset(BaseDataset):
         self.skip_load_imgs = skip_load_imgs
         self.val_fgonly = val_fgonly
         self.val_fgonly_bgwhite = val_fgonly_bgwhite
+        self.ignore_masks_dir = ignore_masks_dir
+        self.ignore_dilate_px = int(ignore_dilate_px)
+        self.berry_ids_dir = None
+        self.berry_id_lut = None
 
         # Check if validation split exists
         with open(osp.join(data_dir, "splits", "val.json")) as f:
@@ -143,6 +151,8 @@ class iPhoneTapip3dDataset(BaseDataset):
         self.imgs: list[torch.Tensor | None] = [None for _ in self.frame_names]
         self.masks: list[torch.Tensor | None] = [None for _ in self.frame_names]
         self.masks_eroded: list[torch.Tensor | None] = [None for _ in self.frame_names]
+        self.ignore_masks = [None for _ in self.frame_names]
+        self.berry_id_maps = [None for _ in self.frame_names]
 
         # Load pre-computed depths
         depth_path = f"{self.tapip3d_dir}/depth/{factor}x/depths.npy"
@@ -325,6 +335,69 @@ class iPhoneTapip3dDataset(BaseDataset):
 
     def get_depth(self, index) -> torch.Tensor:
         return self.depths_array[index]
+
+    def scale_cluster_depth(self, depth_scale):
+        # --depth-scale: divides frame t's depth inside the cluster mask (and its 1 px boundary ring) by s(t), as
+        # fit_berries did. The background keeps its depth
+        for t in range(self.num_frames):
+            self.depths_array[t][self.get_mask(t) >= 0] /= float(depth_scale[t])
+
+    def set_berry_id_lut(self, ids_array, berry_ids_dir):
+        lut = np.full(65536, -1, dtype=np.int64)
+        ids_int = np.asarray(ids_array, dtype=np.int64)
+        lut[ids_int] = np.arange(len(ids_int), dtype=np.int64)
+        self.berry_id_lut = lut
+        self.berry_ids_dir = str(berry_ids_dir)
+        self.berry_id_maps = [None for _ in self.frame_names]
+
+    def load_ignore_mask(self, index):
+        h, w = self.get_image(index).shape[:2]
+        if not self.ignore_masks_dir:
+            return torch.zeros((h, w), dtype=torch.float32)
+        name = self.frame_names[index]
+        stem = name.split("_")[-1]
+        cand_paths = [
+            osp.join(self.ignore_masks_dir, f"{stem}.png"),
+            osp.join(self.ignore_masks_dir, f"{name}.png"),
+            osp.join(self.ignore_masks_dir, f"{stem}.jpg"),
+            osp.join(self.ignore_masks_dir, f"{name}.jpg"),
+        ]
+        path = next((p for p in cand_paths if os.path.exists(p)), None)
+        if path is None:
+            return torch.zeros((h, w), dtype=torch.float32)
+        m = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+        if m is None:
+            return torch.zeros((h, w), dtype=torch.float32)
+        m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+        m_bin = (m > 0).astype(np.uint8)
+        if self.ignore_dilate_px > 0 and m_bin.any():
+            r = self.ignore_dilate_px
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+            m_bin = cv2.dilate(m_bin, k, iterations=1)
+        return torch.from_numpy(m_bin.astype(np.float32))
+
+    def get_ignore_mask(self, index):
+        if self.ignore_masks[index] is None:
+            self.ignore_masks[index] = self.load_ignore_mask(index)
+        return self.ignore_masks[index]
+
+    def load_berry_id_map(self, index):
+        h, w = self.get_image(index).shape[:2]
+        if self.berry_ids_dir is None or self.berry_id_lut is None:
+            return torch.full((h, w), -1, dtype=torch.long)
+        stem = self.frame_names[index].split("_")[-1]
+        path = osp.join(self.berry_ids_dir, f"{stem}.png")
+        labels = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+        if labels is None:
+            return torch.full((h, w), -1, dtype=torch.long)
+        labels = cv2.resize(labels, (w, h), interpolation=cv2.INTER_NEAREST)
+        mapped = self.berry_id_lut[labels]
+        return torch.from_numpy(mapped).long()
+
+    def get_berry_id_map(self, index):
+        if self.berry_id_maps[index] is None:
+            self.berry_id_maps[index] = self.load_berry_id_map(index)
+        return self.berry_id_maps[index]
 
     def load_image(self, index) -> torch.Tensor:
         path = f"{self.img_dir}/{self.frame_names[index]}{self.img_ext}"
@@ -736,7 +809,10 @@ class iPhoneTapip3dDataset(BaseDataset):
             dim=-1,
         )
 
-        if use_kf_tstamps:
+        if self.ignore_masks_dir:
+            # Sample across evenly spaced frames so regions occluded by the hand or cluster in frame 0 are filled in
+            query_idcs = np.linspace(0, self.num_frames - 1, min(12, self.num_frames), dtype=int).tolist()
+        elif use_kf_tstamps:
             query_idcs = self.keyframe_idcs.tolist()
         else:
             num_query_frames = self.num_frames // stride
@@ -749,35 +825,36 @@ class iPhoneTapip3dDataset(BaseDataset):
         for query_idx in tqdm(query_idcs, desc="Loading bkgd points", leave=False):
             img = self.get_image(query_idx)
             depth = self.get_depth(query_idx)
-            bg_mask = self.get_mask(query_idx) < 0
-            bool_mask = (bg_mask * (depth > 0)).to(torch.bool)
+            bg_mask = (self.get_mask(query_idx) < 0) & (self.get_ignore_mask(query_idx) < 0.5)
+            bool_mask = (bg_mask & (depth > 0)).to(torch.bool)
             w2c = self.w2cs[query_idx]
             K = self.Ks[query_idx]
 
-            bmax_x, bmax_y, bmin_x, bmin_y = 0, 0, W, H
-            for p3d, _, _ in bg_geometry:
-                if len(p3d) < 1:
-                    continue
-                p2d = torch.einsum(
-                    "ij,jk,pk->pi", K, w2c[:3], F.pad(p3d, (0, 1), value=1.0)
-                )
-                p2d = p2d[:, :2] / p2d[:, 2:].clamp(min=1e-6)
-                xmin, xmax = p2d[:, 0].min().item(), p2d[:, 0].max().item()
-                ymin, ymax = p2d[:, 1].min().item(), p2d[:, 1].max().item()
+            if not self.ignore_masks_dir:
+                bmax_x, bmax_y, bmin_x, bmin_y = 0, 0, W, H
+                for p3d, _, _ in bg_geometry:
+                    if len(p3d) < 1:
+                        continue
+                    p2d = torch.einsum(
+                        "ij,jk,pk->pi", K, w2c[:3], F.pad(p3d, (0, 1), value=1.0)
+                    )
+                    p2d = p2d[:, :2] / p2d[:, 2:].clamp(min=1e-6)
+                    xmin, xmax = p2d[:, 0].min().item(), p2d[:, 0].max().item()
+                    ymin, ymax = p2d[:, 1].min().item(), p2d[:, 1].max().item()
 
-                bmin_x = min(bmin_x, int(xmin))
-                bmin_y = min(bmin_y, int(ymin))
-                bmax_x = max(bmax_x, int(xmax))
-                bmax_y = max(bmax_y, int(ymax))
+                    bmin_x = min(bmin_x, int(xmin))
+                    bmin_y = min(bmin_y, int(ymin))
+                    bmax_x = max(bmax_x, int(xmax))
+                    bmax_y = max(bmax_y, int(ymax))
 
-            bmin_x = max(0, bmin_x)
-            bmin_y = max(0, bmin_y)
-            bmax_x = min(W, bmax_x)
-            bmax_y = min(H, bmax_y)
-            overlap_mask = torch.ones_like(bool_mask)
-            overlap_mask[bmin_y:bmax_y, bmin_x:bmax_x] = 0
+                bmin_x = max(0, bmin_x)
+                bmin_y = max(0, bmin_y)
+                bmax_x = min(W, bmax_x)
+                bmax_y = min(H, bmax_y)
+                overlap_mask = torch.ones_like(bool_mask)
+                overlap_mask[bmin_y:bmax_y, bmin_x:bmax_x] = 0
+                bool_mask &= overlap_mask
 
-            bool_mask &= overlap_mask
             if bool_mask.sum() < min_per_frame:
                 guru.debug(f"skipping {query_idx=}")
                 continue
@@ -847,10 +924,14 @@ class iPhoneTapip3dDataset(BaseDataset):
             data["depths"] = self.get_depth(index)
 
         tri_mask = self.get_mask(index)
-        valid_mask = tri_mask != 0
-        mask = tri_mask == 1
+        ignore_mask = self.get_ignore_mask(index)
+        valid_mask = (tri_mask != 0) & (ignore_mask < 0.5)
+        mask = (tri_mask == 1) & (ignore_mask < 0.5)
         data["masks"] = mask.float()
         data["valid_masks"] = valid_mask.float()
+        data["ignore_masks"] = ignore_mask.float()
+        if self.berry_ids_dir is not None:
+            data["berry_ids"] = self.get_berry_id_map(index)
 
         if self.training:
             target_inds = torch.from_numpy(

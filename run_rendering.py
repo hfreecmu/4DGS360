@@ -36,6 +36,7 @@ class RenderConfig:
         | None
     ) = None
     show_cameras: bool = True
+    structure: str | None = None
 
 
 def main(cfg: RenderConfig):
@@ -44,11 +45,24 @@ def main(cfg: RenderConfig):
     ckpt_path = cfg.ckpt_path
     assert os.path.exists(ckpt_path)
 
+    scene_norm_dict = None
+    if cfg.data is not None:
+        cache_dir = os.path.join(cfg.data.data_dir, "flow3d_preprocessed/cache")
+        if isinstance(cfg.data, iPhoneTapip3dDataConfig):
+            scene_norm_dict_path = os.path.join(cache_dir, "scene_norm_dict_train.pth")
+        else:
+            scene_norm_dict_path = os.path.join(cache_dir, "scene_norm_dict.pth")
+        if os.path.exists(scene_norm_dict_path):
+            guru.info(f"Loading cached scene_norm_dict from {scene_norm_dict_path}")
+            scene_norm_dict = torch.load(scene_norm_dict_path, weights_only=False)
+
     renderer = Renderer.init_from_checkpoint(
         ckpt_path,
         device,
         work_dir="./",
         port=cfg.port,
+        structure_path=cfg.structure,
+        scene_norm_dict=scene_norm_dict,
     )
 
     guru.info(f"Starting rendering from {renderer.global_step=}")
@@ -63,22 +77,8 @@ def main(cfg: RenderConfig):
 
         guru.info("Loading datasets for camera visualization...")
 
-        # Try to load cached scene_norm_dict
-        scene_norm_dict = None
-        cache_dir = os.path.join(cfg.data.data_dir, "flow3d_preprocessed/cache")
-
-        # Different cache file names for different dataset types
-        if isinstance(cfg.data, iPhoneTapip3dDataConfig):
-            scene_norm_dict_path = os.path.join(cache_dir, "scene_norm_dict_train.pth")
-        else:
-            scene_norm_dict_path = os.path.join(cache_dir, "scene_norm_dict.pth")
-
-        if os.path.exists(scene_norm_dict_path):
-            guru.info(f"Loading cached scene_norm_dict from {scene_norm_dict_path}")
-            scene_norm_dict = torch.load(scene_norm_dict_path)
-        else:
-            guru.warning(f"No cached scene_norm_dict found at {scene_norm_dict_path}")
-            guru.warning("Camera visualization will be skipped. Please run training first to generate cache.")
+        if scene_norm_dict is None:
+            guru.warning("No cached scene_norm_dict found; camera visualization will be skipped.")
 
         if scene_norm_dict is not None:
             # Set skip_load_imgs and scene_norm_dict for camera-only loading

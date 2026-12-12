@@ -484,27 +484,35 @@ class MotionTree(nn.Module):
         return node_positions, node_motion_coefs, node_radius
             
     
-    def _process_nodes(self, node_transforms, gaussian_means, masks, num_bases, num_nodes, ts, level):
+    def _process_nodes(self, node_transforms, gaussian_means, masks, num_bases, num_nodes, ts, level, keep_childless=False):
         """Process each node to compute motion bases, nodes, and parent indices"""
         bases_rots_all, bases_transls_all = [], []
         node_positions_all, node_motion_coefs_all, node_radius_all = [], [], []
         parent_indices_all = []
         parent_indices_to_remove = []
         parent_index = 0
+        # keep_childless: too few Gaussians for the KMeans and the child sampling leave a node childless
+        min_gaussians = max(int(num_bases), int(num_nodes)) if keep_childless else 1
 
         for i in tqdm(range(len(node_transforms)), desc="Adding next level nodes/bases"):
-            if masks[i].sum() == 0:
-                guru.warning(f"No valid Gaussians found for node {i}.")
-                parent_indices_to_remove.append(i)
-                continue
-
-            # Process valid Gaussians for the current node
-            result = self._process_single_node(
-                i, node_transforms[i], gaussian_means, masks[i], num_bases, num_nodes, ts, level, parent_index
-            )
+            result = None
+            if masks[i].sum() < min_gaussians:
+                guru.warning(f"{int(masks[i].sum())} valid Gaussians found for node {i}.")
+            else:
+                # Process valid Gaussians for the current node
+                result = self._process_single_node(
+                    i, node_transforms[i], gaussian_means, masks[i], num_bases, num_nodes, ts, level, parent_index
+                )
 
             if result is None:
-                parent_indices_to_remove.append(i)
+                if keep_childless:
+                    # the node stays, with identity bases and no children
+                    identity = torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], device=self.device)
+                    bases_rots_all.append(identity.expand(int(num_bases), len(ts), 6).clone())
+                    bases_transls_all.append(torch.zeros(int(num_bases), len(ts), 3, device=self.device))
+                    parent_index += 1
+                else:
+                    parent_indices_to_remove.append(i)
                 continue
 
             # Unpack results
@@ -586,13 +594,14 @@ class MotionTree(nn.Module):
 
 
     @torch.no_grad()
-    def deepen(self, gaussian_means, level=None):
+    def deepen(self, gaussian_means, level=None, keep_childless=False):
         """Core function to add one more level to the motion tree.
 
         Args:
             gaussian_meand (torch.Tensor): Gaussian menas (num_gaussians, 3).
             level (int, optional): Current level of the tree. Defaults to None.
-        
+            keep_childless (bool): keep the nodes that get no children (identity bases) instead of removing them.
+
         Returns:
             list: Indices of parent nodes to remove.
         """
@@ -616,7 +625,7 @@ class MotionTree(nn.Module):
 
         # Step 3: Process each node
         results = self._process_nodes(
-            node_transforms, gaussian_means, masks, num_bases, num_nodes, ts, level
+            node_transforms, gaussian_means, masks, num_bases, num_nodes, ts, level, keep_childless
         )
         
         # Step 4: Stack results and update tree

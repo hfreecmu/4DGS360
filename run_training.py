@@ -13,6 +13,7 @@ from loguru import logger as guru
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from flow3d.berries import export_berry_outputs, init_berries_system, load_berries, read_berries
 from flow3d.configs import LossesConfig, OptimizerConfig, SceneLRConfig, load_yaml, update_dataclass
 
 from flow3d.data import (
@@ -34,11 +35,12 @@ from flow3d.init_utils import (
     init_node_params_from_tracks_3d,
 )
 from flow3d.scene_model import SceneModel
+from flow3d.structure import StemSurfels, StemTree, export_refined_structure
 from flow3d.tensor_dataclass import StaticObservations, TrackObservations
 from flow3d.trainer import Trainer
 from flow3d.validator import Validator
 
-from flow3d.params import MotionTree, MotionBasesPerLevel, MotionNodesPerLevel, ParentIndicesPerLevel
+from flow3d.params import GaussianParams, MotionTree, MotionBasesPerLevel, MotionNodesPerLevel, ParentIndicesPerLevel
 
 # import wandb
 
@@ -91,17 +93,38 @@ class TrainConfig:
     debug_node_visibility: int = 0  # Debug node visibility every N steps (0=disabled)
     use_structural_loss: bool = False  # Enable structural loss for front/back distance preservation
     init_velocity_node: float = 0.0  # Velocity-based node initialization weight (0.0=spatial only, 0.5=balanced, 1.0=velocity only)
+    berries: str | None = None  # fit_berries' berries.npz: berry-centric surfels and hierarchical motion
+    depth_scale: str | None = None  # a berries.npz whose s(t) divides the depth inside the cluster mask and the init tracks
+    num_berry_gaussians: int = 160  # uniform Fibonacci surfels per berry
+    num_berry_bases: int = 8  # shared cluster-frame deformation bases for berries
+    export_berries: bool = True  # export refined berries_refined.npz, stems_fg.npz/ply, diagnostics.json on completion
+    init_ckpt: str | None = None  # optional Stage-2 checkpoint to warm-start Stage-4 joint refinement
+    structure: str | None = None  # optional Stage-3 structure.npz to attach articulated StemTree + StemSurfels
 
 
 def main(cfg: TrainConfig):
     backup_code(cfg.work_dir)
+    if cfg.init_ckpt is not None and hasattr(cfg.data, "load_from_cache"):
+        cfg.data.load_from_cache = True
     train_dataset, train_video_view, val_img_dataset, val_kpt_dataset = (
         get_train_val_datasets(cfg.data, load_val=True)
     )
     guru.info(f"Training dataset has {train_dataset.num_frames} frames")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
+
+    # fit_berries' depth scale s(t) on the cluster depth, before the data loader workers start
+    depth_scale = None
+    if cfg.depth_scale is not None:
+        depth_scale = torch.from_numpy(read_berries(cfg.depth_scale, train_dataset)["depth_scale"]).float()
+        train_dataset.scale_cluster_depth(depth_scale)
+        guru.info(f"cluster depth divided by s(t) from {cfg.depth_scale}: {depth_scale.min():.3f} to {depth_scale.max():.3f}")
+
+    if cfg.berries is not None and hasattr(train_dataset, "set_berry_id_lut"):
+        berry_npz = read_berries(cfg.berries, train_dataset)
+        train_dataset.set_berry_id_lut(berry_npz["ids"], osp.dirname(osp.abspath(cfg.berries)))
+        guru.info(f"loaded per-berry ID maps for {len(berry_npz['ids'])} berries from {osp.dirname(osp.abspath(cfg.berries))}")
+
     if isinstance(cfg.data,NvidiaDataConfig):
         guru.info("Overriding configuration with Nvidia-specific settings")
         override_cfg = load_yaml("./flow3d/configs/nvidia.yaml")
@@ -143,6 +166,7 @@ def main(cfg: TrainConfig):
         init_ckpt_path,
         vis=cfg.vis_debug,
         port=cfg.port,
+        depth_scale=depth_scale,
     )
 
     # Load from init.ckpt or last.ckpt if it exists
@@ -158,7 +182,17 @@ def main(cfg: TrainConfig):
         work_dir=cfg.work_dir,
         port=cfg.port,
         writer=writer,
+        train_dataset=train_dataset,
     )
+    # a work dir from another run (baseline or other berries) must not be continued silently
+    berries = trainer.model.berries
+    if (berries is None) != (cfg.berries is None) or (
+        berries is not None and not np.array_equal(berries.ids.cpu().numpy(), np.load(cfg.berries)["ids"])
+    ):
+        raise ValueError(
+            f"{ckpt_path} ({'no' if berries is None else len(berries.ids)} berries) does not match --berries "
+            f"{cfg.berries}: use a new --work-dir"
+        )
 
     train_loader = DataLoader(
         train_dataset,
@@ -218,6 +252,14 @@ def main(cfg: TrainConfig):
                     epoch == cfg.num_epochs - 1):
                     validator.save_train_videos(epoch)
 
+    trainer.save_checkpoint(f"{cfg.work_dir}/checkpoints/last.ckpt")
+    if cfg.berries is not None and cfg.export_berries:
+        export_berry_outputs(trainer.model, train_dataset, cfg.berries, osp.join(cfg.work_dir, "export"))
+    if cfg.structure is not None and trainer.model.stem_tree is not None and cfg.export_berries:
+        export_refined_structure(
+            trainer.model, train_dataset, cfg.structure, cfg.berries, osp.join(cfg.work_dir, "export")
+        )
+
     if writer is not None:
         writer.finish()
         
@@ -229,12 +271,66 @@ def initialize_and_checkpoint_model(
     ckpt_path: str,
     vis: bool = False,
     port: int | None = None,
+    depth_scale=None,
 ):
     if os.path.exists(ckpt_path):
         guru.info(f"model checkpoint exists at {ckpt_path}")
         return
 
-    fg_params, init_rots, init_ts, motion_coefs, bg_params, tracks_3d, cano_t = init_model_from_tracks(
+    Ks = train_dataset.get_Ks().to(device)
+    w2cs = train_dataset.get_w2cs().to(device)
+
+    if cfg.init_ckpt is not None and cfg.structure is not None:
+        guru.info(f"Warm-starting Stage-4 joint refinement from {cfg.init_ckpt} + {cfg.structure}")
+        src_ckpt = torch.load(cfg.init_ckpt, weights_only=False)
+        model = SceneModel.init_from_state_dict(src_ckpt["model"]).to(device)
+        assert model.berries is not None, f"--init-ckpt {cfg.init_ckpt} has no BerrySet"
+        with torch.no_grad():
+            all_ts = torch.arange(model.berries.num_frames, device=device)
+            stage2_motion = model.berries.transforms(all_ts, stem_tree=model.stem_tree).detach()
+        stem_tree = StemTree.init_from_structure_npz(cfg.structure, train_dataset, model.berries, device=device)
+        model.stem_tree = stem_tree
+        model.stem_gaussians = None
+        model.berries.set_residuals_for_fk(stage2_motion, stem_tree)
+        guru.info(f"Saving Stage-4 initialization to {ckpt_path}")
+        os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
+        torch.save({"model": model.state_dict(), "epoch": 0, "global_step": 0}, ckpt_path)
+        return
+
+    if cfg.berries is not None:
+        berry_init = load_berries(cfg.berries, train_dataset)
+        berries, berry_gaussians, berry_lighting = init_berries_system(
+            berry_init, cfg.num_berry_gaussians, cfg.num_berry_bases, device
+        )
+        # Stage 1 starts with 0 generic FG Gaussians; Stage 2 spawns outside-berry stem/residual FG
+        fg_params = GaussianParams(
+            torch.zeros(0, 3, device=device),
+            torch.zeros(0, 4, device=device),
+            torch.zeros(0, 3, device=device),
+            torch.zeros(0, 3, device=device),
+            torch.zeros(0, device=device),
+        )
+        bg_params = None
+        if cfg.num_bg > 0:
+            bg_points = StaticObservations(*train_dataset.get_bkgd_points(cfg.num_bg))
+            assert bg_points.check_sizes()
+            bg_params = init_bg(bg_points).to(device)
+        model = SceneModel(
+            Ks,
+            w2cs,
+            fg_params,
+            motion_tree=None,
+            bg_params=bg_params,
+            berries=berries,
+            berry_gaussians=berry_gaussians,
+            berry_lighting=berry_lighting,
+        )
+        guru.info(f"Saving berry initialization to {ckpt_path}")
+        os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
+        torch.save({"model": model.state_dict(), "epoch": 0, "global_step": 0}, ckpt_path)
+        return
+
+    fg_params, init_rots, init_ts, motion_coefs, bg_params, tracks_3d, cano_t, berry_init = init_model_from_tracks(
         train_dataset,
         cfg.num_fg,
         cfg.num_bg,
@@ -243,10 +339,9 @@ def initialize_and_checkpoint_model(
         port=port,
         invisible_weight=cfg.invisible_weight,
         velocity_weight=cfg.init_velocity_node,
+        depth_scale=depth_scale,
+        berries_path=None,
     )
-
-    Ks = train_dataset.get_Ks().to(device)
-    w2cs = train_dataset.get_w2cs().to(device)
 
     guru.info("Start run_initial_optim")
     run_initial_optim(fg_params, init_rots, init_ts, tracks_3d, motion_coefs, Ks, w2cs, num_iters=1000)
@@ -297,6 +392,8 @@ def init_model_from_tracks(
     port: int | None = None,
     invisible_weight: float = 0.5,
     velocity_weight: float = 0.0,
+    depth_scale=None,
+    berries_path=None,
 ):
     tracks_3d = TrackObservations(*train_dataset.get_tracks_3d(num_fg))
     # one track per gaussian. tracks_3d.shape[gaussian, t, 3]
@@ -305,6 +402,12 @@ def init_model_from_tracks(
 
         ipdb.set_trace()
 
+    if depth_scale is not None:
+        # frame t's depth divided by s(t) about its camera centre, as fit_berries did
+        w2cs = train_dataset.get_w2cs()
+        centers = -torch.einsum("tji,tj->ti", w2cs[:, :3, :3], w2cs[:, :3, 3])
+        tracks_3d.xyz = centers + (tracks_3d.xyz - centers) / depth_scale[:, None]
+
     rot_type = "6d"
     cano_t = int(
         tracks_3d.visibles.sum(dim=0).argmax().item()
@@ -312,6 +415,7 @@ def init_model_from_tracks(
     guru.info(f"{cano_t=} {num_fg=} {num_bg=} {num_motion_bases=}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    berry_init = None
     init_rots, init_ts, motion_coefs, tracks_3d = init_motion_params_with_procrustes(
         tracks_3d, num_motion_bases, rot_type, cano_t, vis=vis, port=port, invisible_weight=invisible_weight
     )
@@ -331,7 +435,7 @@ def init_model_from_tracks(
         bg_params = bg_params.to(device)
 
     tracks_3d = tracks_3d.to(device)
-    return fg_params, init_rots, init_ts, motion_coefs, bg_params, tracks_3d, cano_t
+    return fg_params, init_rots, init_ts, motion_coefs, bg_params, tracks_3d, cano_t, berry_init
 
 
 def backup_code(work_dir):
