@@ -631,6 +631,16 @@ def export_refined_structure(model, train_dataset, orig_structure_path, orig_ber
 
     orig_s = dict(np.load(orig_structure_path))
     orig_b = dict(np.load(orig_berries_path))
+    kept_obs_ids = berries.ids.detach().cpu().numpy()
+    if len(kept_obs_ids) != len(orig_b["ids"]) or not np.array_equal(kept_obs_ids, orig_b["ids"]):
+        id_to_orig = {int(bid): i for i, bid in enumerate(orig_b["ids"])}
+        perm_b = np.array([id_to_orig[int(bid)] for bid in kept_obs_ids], dtype=np.int64)
+        B_orig = len(orig_b["ids"])
+        for k, v in list(orig_b.items()):
+            if k in ("frames", "w2c", "K", "G", "depth_scale", "gpa_residual", "tracklet_ids", "tracklet_berry", "recip_berry"):
+                continue
+            if not k.startswith("point_") and isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == B_orig:
+                orig_b[k] = v[perm_b]
     cano_t = int(st.cano_t.item())
 
     R_full, p_full, xyz_cano, _ = st.forward_kinematics(all_ts, berries=berries)

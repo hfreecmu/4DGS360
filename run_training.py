@@ -122,8 +122,12 @@ def main(cfg: TrainConfig):
 
     if cfg.berries is not None and hasattr(train_dataset, "set_berry_id_lut"):
         berry_npz = read_berries(cfg.berries, train_dataset)
-        train_dataset.set_berry_id_lut(berry_npz["ids"], osp.dirname(osp.abspath(cfg.berries)))
-        guru.info(f"loaded per-berry ID maps for {len(berry_npz['ids'])} berries from {osp.dirname(osp.abspath(cfg.berries))}")
+        lut_ids = berry_npz["ids"]
+        if cfg.init_ckpt is not None and cfg.structure is not None:
+            s_hdr = np.load(cfg.structure)
+            lut_ids = s_hdr["berry_ids"][s_hdr["berry_observed"].astype(bool)]
+        train_dataset.set_berry_id_lut(lut_ids, osp.dirname(osp.abspath(cfg.berries)))
+        guru.info(f"loaded per-berry ID maps for {len(lut_ids)} berries from {osp.dirname(osp.abspath(cfg.berries))}")
 
     if isinstance(cfg.data,NvidiaDataConfig):
         guru.info("Overriding configuration with Nvidia-specific settings")
@@ -186,8 +190,15 @@ def main(cfg: TrainConfig):
     )
     # a work dir from another run (baseline or other berries) must not be continued silently
     berries = trainer.model.berries
+    expected_ids = None
+    if cfg.berries is not None:
+        if cfg.init_ckpt is not None and cfg.structure is not None:
+            s_hdr = np.load(cfg.structure)
+            expected_ids = s_hdr["berry_ids"][s_hdr["berry_observed"].astype(bool)]
+        else:
+            expected_ids = np.load(cfg.berries)["ids"]
     if (berries is None) != (cfg.berries is None) or (
-        berries is not None and not np.array_equal(berries.ids.cpu().numpy(), np.load(cfg.berries)["ids"])
+        berries is not None and not np.array_equal(berries.ids.cpu().numpy(), expected_ids)
     ):
         raise ValueError(
             f"{ckpt_path} ({'no' if berries is None else len(berries.ids)} berries) does not match --berries "
@@ -285,6 +296,9 @@ def initialize_and_checkpoint_model(
         src_ckpt = torch.load(cfg.init_ckpt, weights_only=False)
         model = SceneModel.init_from_state_dict(src_ckpt["model"]).to(device)
         assert model.berries is not None, f"--init-ckpt {cfg.init_ckpt} has no BerrySet"
+        s_hdr = np.load(cfg.structure)
+        obs_struct_ids = s_hdr["berry_ids"][s_hdr["berry_observed"].astype(bool)]
+        model.filter_berries_to_ids(obs_struct_ids)
         with torch.no_grad():
             all_ts = torch.arange(model.berries.num_frames, device=device)
             stage2_motion = model.berries.transforms(all_ts, stem_tree=model.stem_tree).detach()

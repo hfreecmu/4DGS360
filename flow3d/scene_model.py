@@ -72,6 +72,21 @@ class SceneModel(nn.Module):
     def has_bg(self):
         return self.bg is not None
 
+    @torch.no_grad()
+    def filter_berries_to_ids(self, keep_ids):
+        # Prune observed BerrySet & BerrySurfels to match a filtered subset of berry IDs (e.g. from structure.npz)
+        if self.berries is None:
+            return
+        keep_set = {int(i) for i in keep_ids}
+        cur_ids = self.berries.ids.detach().cpu().numpy()
+        keep_idx = [i for i, bid in enumerate(cur_ids) if int(bid) in keep_set]
+        if len(keep_idx) == len(cur_ids):
+            return
+        idx_t = torch.tensor(keep_idx, dtype=torch.long, device=self.berries.ids.device)
+        self.berries = self.berries.subset(idx_t)
+        if self.berry_gaussians is not None:
+            self.berry_gaussians = self.berry_gaussians.subset(idx_t)
+
     def gaussian_parts(self):
         # the Gaussian sets in render order, by parameter-name prefix
         return [

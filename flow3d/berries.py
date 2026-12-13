@@ -295,6 +295,31 @@ class BerrySet(nn.Module):
         self.params["turns"].data.copy_(turns.float())
         self.params["offsets"].data.copy_(offsets.float())
 
+    @torch.no_grad()
+    def subset(self, keep_idx):
+        # Return a new BerrySet restricted to keep_idx (1D LongTensor on self.ids.device)
+        keep_idx = keep_idx.long().to(self.ids.device)
+        b = BerrySet(
+            ids=self.ids[keep_idx],
+            cano_t=int(self.cano_t.item()),
+            centers=self.params["centers"][keep_idx].detach(),
+            rots=self.params["rots"][keep_idx].detach(),
+            log_radii_init=self.log_radii_init[keep_idx],
+            log_radii_delta=self.params["log_radii_delta"][keep_idx].detach(),
+            vis_frac=self.vis_frac[keep_idx],
+            r0_scene=float(self.r0_scene.item()),
+            global_rots=self.params["global_rots"].detach(),
+            global_transls=self.params["global_transls"].detach(),
+            basis_rots=self.params["basis_rots"].detach(),
+            basis_transls=self.params["basis_transls"].detach(),
+            basis_coefs=self.params["basis_coefs"][keep_idx].detach(),
+            offsets=self.params["offsets"][keep_idx].detach(),
+            turns=self.params["turns"][keep_idx].detach(),
+        ).to(self.ids.device)
+        b.centers_init.copy_(self.centers_init[keep_idx])
+        b.rots_init.copy_(self.rots_init[keep_idx])
+        return b
+
 
 class BerrySurfels(nn.Module):
     """Fixed uniform Fibonacci surfel atlas strictly locked onto each berry ellipsoid's surface.
@@ -480,6 +505,31 @@ class BerrySurfels(nn.Module):
         albedo = torch.sigmoid(logits_u).reshape(-1, 3)
         opacities = torch.full((U * K_s,), 0.985, dtype=torch.float32, device=device)
         return means, quats, normals_w, scales, albedo, opacities
+
+    @torch.no_grad()
+    def subset(self, keep_idx):
+        # Return a new BerrySurfels restricted to berries in keep_idx (1D LongTensor)
+        device = self.u_init.device
+        keep_idx = keep_idx.long().to(device)
+        B_old = self.params["base_colors"].shape[0]
+        K_s = self.num_gaussians // B_old
+        B_new = len(keep_idx)
+        sel_g = (keep_idx[:, None] * K_s + torch.arange(K_s, device=device)[None, :]).reshape(-1)
+        new_bidx = torch.arange(B_new, device=device).repeat_interleave(K_s)
+        # Re-index per-berry neighbor indices within each kept berry's K_s block
+        nbr_local = (self.nbr_idx[sel_g] % K_s) + new_bidx[:, None] * K_s
+        return BerrySurfels(
+            berry_index=new_bidx,
+            u_init=self.u_init[sel_g],
+            nbr_idx=nbr_local,
+            base_spacing=float(self.base_spacing.item()),
+            base_colors=self.params["base_colors"][keep_idx].detach(),
+            delta_colors=self.params["delta_colors"][sel_g].detach(),
+            u_delta=self.params["u_delta"][sel_g].detach(),
+            twist=self.params["twist"][sel_g].detach(),
+            log_tscales=self.params["log_tscales"][sel_g].detach(),
+            opacities=self.params["opacities"][sel_g].detach(),
+        ).to(device)
 
 
 class SceneLighting(nn.Module):
@@ -1070,11 +1120,21 @@ def export_berry_outputs(model, dataset, berries_npz_path, export_dir):
     x_cluster = (np.einsum("tij,btj->bti", G_inv[:, :3, :3], c_colmap) + G_inv[None, :, :3, 3]).astype(np.float32)
 
     refined = dict(orig)
+    kept_ids = berries.ids.cpu().numpy().astype(orig["ids"].dtype)
+    if len(kept_ids) != len(orig["ids"]) or not np.array_equal(kept_ids, orig["ids"]):
+        id_to_orig = {int(bid): i for i, bid in enumerate(orig["ids"])}
+        perm_orig = np.array([id_to_orig[int(bid)] for bid in kept_ids], dtype=np.int64)
+        B_orig = len(orig["ids"])
+        for k, v in list(refined.items()):
+            if k in ("frames", "w2c", "K", "G", "depth_scale", "gpa_residual", "tracklet_ids", "tracklet_berry", "recip_berry"):
+                continue
+            if not k.startswith("point_") and isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == B_orig:
+                refined[k] = v[perm_orig]
     refined["G"] = G_colmap
     refined["radii"] = radii_colmap
     refined["poses"] = poses_colmap
     refined["x"] = x_cluster
-    refined["ids"] = berries.ids.cpu().numpy().astype(orig["ids"].dtype)
+    refined["ids"] = kept_ids
     np.savez(export_dir / "berries_refined.npz", **refined)
 
     # Export Stage-2 stems/unassigned FG Gaussians in COLMAP world coords

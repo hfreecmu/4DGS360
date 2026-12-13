@@ -136,6 +136,8 @@ class Renderer:
         model = SceneModel.init_from_state_dict(state_dict)
         model = model.to(device)
         if structure_path is not None and model.stem_tree is None and model.berries is not None and scene_norm_dict is not None:
+            s_hdr = np.load(structure_path)
+            model.filter_berries_to_ids(s_hdr["berry_ids"][s_hdr["berry_observed"].astype(bool)])
             norm_proxy = SimpleNamespace(
                 transform=scene_norm_dict["transfm"],
                 scale=float(scene_norm_dict["scale"]),
