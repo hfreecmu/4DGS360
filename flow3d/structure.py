@@ -2,20 +2,17 @@
 (StemSurfels) for joint 4DGS360 refinement and live viser skeleton visualization.
 """
 
-import json
 import math
-import sys
-from pathlib import Path
 
 import numpy as np
 import roma
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from ctgc.structure.export_physics import calibrate_physics, export_all_structure_outputs
 from loguru import logger as guru
 from pytorch3d.ops import knn_points
 
-from flow3d.berries import compose_rt
 from flow3d.transforms import cont_6d_to_rmat, rmat_to_cont_6d
 
 LEVEL_ROOT = 0
@@ -613,12 +610,6 @@ def export_refined_structure(model, train_dataset, orig_structure_path, orig_ber
     # Export refined Stage-4 StemTree back to COLMAP & metric coordinates (structure_refined.npz, MJCF, URDF, PLY)
     if model.stem_tree is None:
         return
-    repo_root = Path(__file__).resolve().parents[3]
-    struct_scripts = str(repo_root / "scripts/structure")
-    if struct_scripts not in sys.path:
-        sys.path.insert(0, struct_scripts)
-    from export_physics import calibrate_physics, export_all_structure_outputs  # runtime bridge to repo exporter
-
     st = model.stem_tree
     berries = model.berries
     device = st.parent.device
