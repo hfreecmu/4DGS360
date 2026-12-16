@@ -19,7 +19,8 @@ LEVEL_ROOT = 0
 LEVEL_RACHIS = 1
 LEVEL_PRIMARY = 2
 LEVEL_SECONDARY = 3
-LEVEL_PEDICEL = 4
+LEVEL_TERTIARY = 4
+LEVEL_PEDICEL = 5
 
 MAX_NODE_DELTA_R0 = 0.50
 MAX_SEG_RADIUS_LOG_DELTA = 0.25
@@ -82,9 +83,13 @@ class StemTree(nn.Module):
         unseen_radii=None,
         unseen_centers_cano=None,
         unseen_rots_cano=None,
+        node_ids=None,
     ):
         super().__init__()
         self.register_buffer("parent", parent.long())
+        if node_ids is None:
+            node_ids = torch.arange(parent.shape[0], dtype=torch.long, device=parent.device)
+        self.register_buffer("node_ids", node_ids.long())
         self.register_buffer("level", level.long())
         self.register_buffer("node_berry", node_berry.long())
         if node_observed is None:
@@ -172,6 +177,7 @@ class StemTree(nn.Module):
             unseen_radii=state_dict.get(f"{prefix}unseen_radii"),
             unseen_centers_cano=state_dict.get(f"{prefix}unseen_centers_cano"),
             unseen_rots_cano=state_dict.get(f"{prefix}unseen_rots_cano"),
+            node_ids=state_dict.get(f"{prefix}node_ids"),
         )
 
     @staticmethod
@@ -249,6 +255,7 @@ class StemTree(nn.Module):
             unseen_R_norm = torch.zeros(0, 3, 3, dtype=torch.float32)
 
         N = len(parent)
+        node_ids = d["node_ids"].astype(np.int64) if "node_ids" in d else np.arange(N, dtype=np.int64)
         tree = StemTree(
             parent=torch.from_numpy(parent),
             level=torch.from_numpy(level),
@@ -274,6 +281,7 @@ class StemTree(nn.Module):
             unseen_radii=unseen_r_norm,
             unseen_centers_cano=unseen_c_norm,
             unseen_rots_cano=unseen_R_norm,
+            node_ids=torch.from_numpy(node_ids),
         ).to(device)
         guru.info(
             f"Loaded StemTree from {path}: {N} nodes, {len(obs_perm)} observed berries, "
@@ -696,6 +704,7 @@ def export_refined_structure(model, train_dataset, orig_structure_path, orig_ber
         "r0_colmap": r0_col,
         "cano_t": cano_t,
         "up_dir": orig_s["up_dir"].astype(np.float64),
+        "node_ids": st.node_ids.cpu().numpy(),
         "parent": st.parent.cpu().numpy(),
         "level": st.level.cpu().numpy(),
         "node_berry": st.node_berry.cpu().numpy(),

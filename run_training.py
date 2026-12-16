@@ -100,6 +100,8 @@ class TrainConfig:
     export_berries: bool = True  # export refined berries_refined.npz, stems_fg.npz/ply, diagnostics.json on completion
     init_ckpt: str | None = None  # optional Stage-2 checkpoint to warm-start Stage-4 joint refinement
     structure: str | None = None  # optional Stage-3 structure.npz to attach articulated StemTree + StemSurfels
+    freeze_stem_nodes: bool = True  # freeze Stage-4 canonical interior stem nodes & radii (set False to refine)
+    enable_stem_surfels: bool = False  # opt-in branch-attached StemSurfels during Stage-4 training
 
 
 def main(cfg: TrainConfig):
@@ -188,6 +190,13 @@ def main(cfg: TrainConfig):
         writer=writer,
         train_dataset=train_dataset,
     )
+    if cfg.structure is not None and cfg.freeze_stem_nodes and trainer.model.stem_tree is not None:
+        for p_key in ("node_deltas", "log_radii_delta"):
+            trainer.model.stem_tree.params[p_key].requires_grad_(False)
+            full_key = f"stem_tree.params.{p_key}"
+            trainer.optimizers.pop(full_key, None)
+            trainer.schedulers.pop(full_key, None)
+        guru.info("Stage-4: frozen canonical stem_tree node_deltas and log_radii_delta")
     # a work dir from another run (baseline or other berries) must not be continued silently
     berries = trainer.model.berries
     expected_ids = None
@@ -304,7 +313,12 @@ def initialize_and_checkpoint_model(
             stage2_motion = model.berries.transforms(all_ts, stem_tree=model.stem_tree).detach()
         stem_tree = StemTree.init_from_structure_npz(cfg.structure, train_dataset, model.berries, device=device)
         model.stem_tree = stem_tree
-        model.stem_gaussians = None
+        if cfg.enable_stem_surfels:
+            model.stem_gaussians = StemSurfels.init_from_stem_tree(
+                stem_tree, berries=model.berries, fg_gaussians=model.fg, device=device
+            )
+        else:
+            model.stem_gaussians = None
         model.berries.set_residuals_for_fk(stage2_motion, stem_tree)
         guru.info(f"Saving Stage-4 initialization to {ckpt_path}")
         os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)

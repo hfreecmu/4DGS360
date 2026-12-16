@@ -158,11 +158,13 @@ class Trainer:
 
     def load_checkpoint_optimizers(self, opt_ckpt):
         for k, v in self.optimizers.items():
-            v.load_state_dict(opt_ckpt[k])
+            if k in opt_ckpt:
+                v.load_state_dict(opt_ckpt[k])
 
     def load_checkpoint_schedulers(self, sched_ckpt):
         for k, v in self.schedulers.items():
-            v.load_state_dict(sched_ckpt[k])
+            if k in sched_ckpt:
+                v.load_state_dict(sched_ckpt[k])
 
     @torch.inference_mode()
     def render_fn(self, camera_state: CameraState, img_wh: tuple[int, int]):
