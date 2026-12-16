@@ -5,6 +5,7 @@ lighting, physical/instance supervision losses, Stage-2 stem spawning, and COLMA
 
 import json
 import math
+import shutil
 from pathlib import Path
 
 import cv2
@@ -35,6 +36,8 @@ SURFEL_OPACITY_FLOOR = 0.85  # watertight solid berry skin
 SURFEL_SLIDE_MAX = 0.12  # max unit-sphere tangent slide around Fibonacci site
 ASPECT_FREE_LIMIT = 1.35  # soft aspect penalty starts above this
 COLLISION_MARGIN_R0 = 0.03  # allow slight berry-to-berry contact before repelling
+STAGE4_MAX_OFFSET_R0 = 0.25  # smooth cap (~2.1 mm) on Stage-4 per-berry translation compliance residual
+STAGE4_MAX_TURN_RAD = math.radians(15.0)  # smooth cap on Stage-4 per-berry rotational compliance residual
 STEM_KNN = 4  # nearest berries driving each Stage-2 stem/unassigned FG Gaussian
 SH_C1 = 0.4886025119
 SH_C2_0 = 1.0925484306
@@ -98,6 +101,7 @@ class BerrySet(nn.Module):
         basis_coefs,
         offsets,
         turns,
+        promoted=None,
     ):
         super().__init__()
         self.register_buffer("ids", ids.long())
@@ -106,6 +110,9 @@ class BerrySet(nn.Module):
         self.register_buffer("rots_init", rots.detach().clone())
         self.register_buffer("log_radii_init", log_radii_init.detach().clone())
         self.register_buffer("vis_frac", vis_frac.float())
+        if promoted is None:
+            promoted = torch.zeros(ids.shape[0], dtype=torch.bool, device=ids.device)
+        self.register_buffer("promoted", promoted.bool().to(ids.device))
         self.register_buffer("r0_scene", torch.as_tensor(float(r0_scene), dtype=torch.float32))
         self.params = nn.ParameterDict(
             {
@@ -153,6 +160,7 @@ class BerrySet(nn.Module):
             state_dict[f"{p}basis_coefs"],
             state_dict[f"{p}offsets"],
             state_dict[f"{p}turns"],
+            promoted=state_dict.get(f"{prefix}promoted"),
         )
         b.centers_init.copy_(state_dict[f"{prefix}centers_init"])
         b.rots_init.copy_(state_dict[f"{prefix}rots_init"])
@@ -197,19 +205,29 @@ class BerrySet(nn.Module):
         dq_b = normalize_dq(dq_b)
         return dq_to_rt(dq_b)
 
-    def get_residual_rt(self, ts):
-        # Per-berry rigid compliance residual E_b(t) around canonical center c (pinned to identity at cano_t)
-        c = self.params["centers"]
+    def get_effective_residuals(self, ts, cap_stage4=False):
         is_cano = ts == self.cano_t
         turns = torch.where(is_cano[None, :, None], torch.zeros_like(self.params["turns"][:, ts]), self.params["turns"][:, ts])
         offsets = torch.where(is_cano[None, :, None], torch.zeros_like(self.params["offsets"][:, ts]), self.params["offsets"][:, ts])
+        if cap_stage4:
+            max_off = STAGE4_MAX_OFFSET_R0 * self.r0_scene
+            off_nrm = offsets.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+            offsets = offsets * (max_off * torch.tanh(off_nrm / max_off) / off_nrm)
+            turn_nrm = turns.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+            turns = turns * (STAGE4_MAX_TURN_RAD * torch.tanh(turn_nrm / STAGE4_MAX_TURN_RAD) / turn_nrm)
+        return turns, offsets
+
+    def get_residual_rt(self, ts, cap_stage4=False):
+        # Per-berry rigid compliance residual E_b(t) around canonical center c (pinned to identity at cano_t)
+        c = self.params["centers"]
+        turns, offsets = self.get_effective_residuals(ts, cap_stage4=cap_stage4)
         R_e = roma.rotvec_to_rotmat(turns)  # (B, t, 3, 3)
         t_e = c[:, None] + offsets - torch.einsum("btij,bj->bti", R_e, c)
         return R_e, t_e
 
     def get_local_transforms(self, ts):
         # L_b(t) = Q_b(t) E_b(t) in cluster-canonical frame (small transforms) -> (B, t, 3, 3), (B, t, 3)
-        R_e, t_e = self.get_residual_rt(ts)
+        R_e, t_e = self.get_residual_rt(ts, cap_stage4=False)
         R_q, t_q = self.get_shared_rt(ts)
         return compose_rt(R_q, t_q, R_e, t_e)
 
@@ -217,7 +235,7 @@ class BerrySet(nn.Module):
         # Stage 2: T_b(t) = G(t) Q_b(t) E_b(t); Stage 4 (stem_tree != None): T_b(t) = T_FK(b, t) E_b(t)
         if stem_tree is not None:
             R_fk, t_fk = stem_tree.berry_fk_transforms(ts, self)
-            R_e, t_e = self.get_residual_rt(ts)
+            R_e, t_e = self.get_residual_rt(ts, cap_stage4=True)
             R_w, t_w = compose_rt(R_fk, t_fk, R_e, t_e)
             return torch.cat([R_w, t_w[..., None]], dim=-1)
         R_l, t_l = self.get_local_transforms(ts)
@@ -273,8 +291,18 @@ class BerrySet(nn.Module):
         offsets = torch.einsum("btij,bj->bti", R_e, c) + t_e - c[:, None]
         turns[:, self.cano_t] = 0.0
         offsets[:, self.cano_t] = 0.0
-        self.params["turns"].data.copy_(turns.float())
-        self.params["offsets"].data.copy_(offsets.float())
+        # Invert the smooth Stage-4 tanh cap cleanly so warm-start residuals stay inside the bounded region.
+        max_off = float(STAGE4_MAX_OFFSET_R0 * self.r0_scene.item())
+        off_nrm = offsets.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        off_ratio = (off_nrm / max(max_off, 1e-8)).clamp(max=0.95)
+        offsets_raw = offsets * (max_off * torch.atanh(off_ratio) / off_nrm)
+        turn_nrm = turns.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        turn_ratio = (turn_nrm / max(STAGE4_MAX_TURN_RAD, 1e-8)).clamp(max=0.95)
+        turns_raw = turns * (STAGE4_MAX_TURN_RAD * torch.atanh(turn_ratio) / turn_nrm)
+        turns_raw[:, self.cano_t] = 0.0
+        offsets_raw[:, self.cano_t] = 0.0
+        self.params["turns"].data.copy_(turns_raw.float())
+        self.params["offsets"].data.copy_(offsets_raw.float())
 
     @torch.no_grad()
     def set_residuals_for_motion(self, target_motion):
@@ -315,9 +343,40 @@ class BerrySet(nn.Module):
             basis_coefs=self.params["basis_coefs"][keep_idx].detach(),
             offsets=self.params["offsets"][keep_idx].detach(),
             turns=self.params["turns"][keep_idx].detach(),
+            promoted=self.promoted[keep_idx],
         ).to(self.ids.device)
         b.centers_init.copy_(self.centers_init[keep_idx])
         b.rots_init.copy_(self.rots_init[keep_idx])
+        return b
+
+    @torch.no_grad()
+    def extend(self, new_ids, new_centers, new_rots, new_radii, new_vis_frac, new_basis_coefs, new_offsets, new_turns):
+        # Return a new BerrySet with promoted berries appended
+        dev = self.ids.device
+        n_new = len(new_ids)
+        if n_new == 0:
+            return self
+        new_log_r = new_radii.clamp_min(1e-6).log().to(dev)
+        b = BerrySet(
+            ids=torch.cat([self.ids, new_ids.long().to(dev)], dim=0),
+            cano_t=int(self.cano_t.item()),
+            centers=torch.cat([self.params["centers"].detach(), new_centers.float().to(dev)], dim=0),
+            rots=torch.cat([self.params["rots"].detach(), new_rots.float().to(dev)], dim=0),
+            log_radii_init=torch.cat([self.log_radii_init, new_log_r], dim=0),
+            log_radii_delta=torch.cat([self.params["log_radii_delta"].detach(), torch.zeros(n_new, 3, device=dev)], dim=0),
+            vis_frac=torch.cat([self.vis_frac, new_vis_frac.float().to(dev)], dim=0),
+            r0_scene=float(self.r0_scene.item()),
+            global_rots=self.params["global_rots"].detach(),
+            global_transls=self.params["global_transls"].detach(),
+            basis_rots=self.params["basis_rots"].detach(),
+            basis_transls=self.params["basis_transls"].detach(),
+            basis_coefs=torch.cat([self.params["basis_coefs"].detach(), new_basis_coefs.float().to(dev)], dim=0),
+            offsets=torch.cat([self.params["offsets"].detach(), new_offsets.float().to(dev)], dim=0),
+            turns=torch.cat([self.params["turns"].detach(), new_turns.float().to(dev)], dim=0),
+            promoted=torch.cat([self.promoted, torch.ones(n_new, dtype=torch.bool, device=dev)], dim=0),
+        ).to(dev)
+        b.centers_init.copy_(torch.cat([self.centers_init, new_centers.float().to(dev)], dim=0))
+        b.rots_init.copy_(torch.cat([self.rots_init, new_rots.float().to(dev)], dim=0))
         return b
 
 
@@ -529,6 +588,33 @@ class BerrySurfels(nn.Module):
             twist=self.params["twist"][sel_g].detach(),
             log_tscales=self.params["log_tscales"][sel_g].detach(),
             opacities=self.params["opacities"][sel_g].detach(),
+        ).to(device)
+
+    @torch.no_grad()
+    def extend(self, new_base_colors):
+        # Return a new BerrySurfels with Fibonacci surfel shells appended for new berries
+        device = self.u_init.device
+        n_new = int(new_base_colors.shape[0])
+        if n_new == 0:
+            return self
+        B_old = self.params["base_colors"].shape[0]
+        K_s = self.num_gaussians // B_old
+        u_single = self.u_init[:K_s].detach().clone()
+        nbr_single = (self.nbr_idx[:K_s] % K_s).detach().clone()
+        new_bidx = (B_old + torch.arange(n_new, device=device)).repeat_interleave(K_s)
+        new_nbr = (nbr_single[None] + (B_old + torch.arange(n_new, device=device))[:, None, None] * K_s).reshape(-1, nbr_single.shape[-1])
+        n_new_g = n_new * K_s
+        return BerrySurfels(
+            berry_index=torch.cat([self.berry_index, new_bidx], dim=0),
+            u_init=torch.cat([self.u_init, u_single.repeat(n_new, 1)], dim=0),
+            nbr_idx=torch.cat([self.nbr_idx, new_nbr], dim=0),
+            base_spacing=float(self.base_spacing.item()),
+            base_colors=torch.cat([self.params["base_colors"].detach(), new_base_colors.float().to(device)], dim=0),
+            delta_colors=torch.cat([self.params["delta_colors"].detach(), torch.zeros(n_new_g, 3, device=device)], dim=0),
+            u_delta=torch.cat([self.params["u_delta"].detach(), torch.zeros(n_new_g, 3, device=device)], dim=0),
+            twist=torch.cat([self.params["twist"].detach(), torch.zeros(n_new_g, device=device)], dim=0),
+            log_tscales=torch.cat([self.params["log_tscales"].detach(), torch.zeros(n_new_g, 2, device=device)], dim=0),
+            opacities=torch.cat([self.params["opacities"].detach(), torch.zeros(n_new_g, device=device)], dim=0),
         ).to(device)
 
 
@@ -823,24 +909,350 @@ def berry_interior_repulsion_loss(berries, fg_means):
     return (pen * pen).mean()
 
 
+@torch.no_grad()
+def canonical_ellipsoid_overlaps(berries):
+    # Exact pairwise directional ellipsoid overlap and center distance at cano_t (in r0 units)
+    c = berries.params["centers"].detach()  # (B, 3)
+    R = berries.get_rotmats().detach()  # (B, 3, 3)
+    r = berries.get_radii().detach().clamp_min(1e-6)  # (B, 3)
+    B = c.shape[0]
+    r0 = float(berries.r0_scene.item())
+    ov = torch.zeros((B, B), device=c.device, dtype=torch.float32)
+    dist_r0 = torch.cdist(c, c) / max(r0, 1e-8)
+    if B < 2:
+        return ov, dist_r0
+    inv_r2 = 1.0 / (r * r)
+    A = torch.einsum("bij,bj,bkj->bik", R, inv_r2, R)
+    diff = c[:, None] - c[None, :]  # (B, B, 3)
+    dist = torch.sqrt((diff * diff).sum(dim=-1).clamp_min(1e-12))
+    triu = torch.triu(torch.ones(B, B, dtype=torch.bool, device=c.device), diagonal=1)
+    r_max = r.max(dim=-1).values
+    near = triu & (dist < (r_max[:, None] + r_max[None, :]) * 1.15)
+    if near.any():
+        bi, bj = torch.where(near)
+        d_vec = diff[bi, bj]
+        d_val = dist[bi, bj]
+        d_hat = d_vec / d_val[:, None]
+        rad_i = torch.rsqrt(torch.einsum("pi,pij,pj->p", d_hat, A[bi], d_hat).clamp_min(1e-8))
+        rad_j = torch.rsqrt(torch.einsum("pi,pij,pj->p", d_hat, A[bj], d_hat).clamp_min(1e-8))
+        pen = F.relu(rad_i + rad_j - d_val) / max(r0, 1e-8)
+        ov[bi, bj] = pen
+        ov[bj, bi] = pen
+    return ov, dist_r0
+
+
+def _project_ellipsoid_mask_overlap(c_w, R_w, r, w2c, K, mask_xy, mask_center, mask_r_px):
+    # Project 3D ellipsoid onto 2D image and measure fraction of mask_xy inside projected ellipse
+    Rc = w2c[:3, :3]
+    tc = w2c[:3, 3]
+    c_cam = Rc @ c_w + tc
+    z = float(c_cam[2].item())
+    if z <= 1e-4:
+        return 0.0, False
+    axes_cam = (Rc @ R_w) * r[None, :]
+    Q_cam = axes_cam @ axes_cam.T
+    fx, fy = float(K[0, 0].item()), float(K[1, 1].item())
+    cx, cy = float(K[0, 2].item()), float(K[1, 2].item())
+    u0 = fx * float(c_cam[0].item()) / z + cx
+    v0 = fy * float(c_cam[1].item()) / z + cy
+    J = c_w.new_tensor(
+        [
+            [fx / z, 0.0, -fx * float(c_cam[0].item()) / (z * z)],
+            [0.0, fy / z, -fy * float(c_cam[1].item()) / (z * z)],
+        ]
+    )
+    B_mat = J @ Q_cam @ J.T + 1e-4 * torch.eye(2, device=c_w.device, dtype=c_w.dtype)
+    try:
+        B_inv = torch.linalg.inv(B_mat)
+    except RuntimeError:
+        return 0.0, False
+    ctr = c_w.new_tensor([u0, v0])
+    d = mask_xy - ctr[None]
+    m2 = torch.einsum("pi,ij,pj->p", d, B_inv, d)
+    hit_frac = float((m2 <= 1.25).float().mean().item())
+    ctr_dist = float(torch.norm(ctr - mask_center).item())
+    ctr_ok = ctr_dist <= max(1.15 * mask_r_px, 6.0)
+    return hit_frac, ctr_ok
+
+
+@torch.no_grad()
+def recenter_berries_canonical(berries, dataset, lut_ids=None, min_mask_px=15, fg=None):
+    # Shift canonical centers of berries unseen at cano_t to remove constant offset bias from their visible frames.
+    # Preserves world poses identically on all frames t != cano_t via exact offset compensation, and re-solves
+    # canonical stems_fg positions so stems_fg stays aligned in world space before berry promotion.
+    B = berries.num_berries
+    T = berries.num_frames
+    cano_t = int(berries.cano_t.item())
+    device = berries.ids.device
+    r0 = float(berries.r0_scene.item())
+
+    ids_cur = berries.ids.detach().cpu().numpy().astype(np.int64)
+    id_to_row = {int(bid): i for i, bid in enumerate(ids_cur)}
+    lut_arr = np.asarray(lut_ids, dtype=np.int64) if lut_ids is not None else ids_cur
+
+    vis_frames = [[] for _ in range(B)]
+    for t in range(T):
+        bmap = dataset.get_berry_id_map(t)
+        if bmap is None:
+            continue
+        bmap_np = bmap.cpu().numpy()
+        valid = bmap_np >= 0
+        if not valid.any():
+            continue
+        u_vals, counts = np.unique(bmap_np[valid], return_counts=True)
+        for u_v, cnt in zip(u_vals, counts):
+            if cnt < min_mask_px or u_v >= len(lut_arr):
+                continue
+            row = id_to_row.get(int(lut_arr[int(u_v)]))
+            if row is not None:
+                vis_frames[row].append(t)
+
+    # Capture pre-shift stems_fg world positions on non-canonical frames so we can keep stems_fg aligned
+    has_fg = fg is not None and fg.num_gaussians > 0 and T > 1
+    fg_pts_old = None
+    fg_world_old = None
+    ts_ref = None
+    idxs_old = None
+    w_old = None
+    if has_fg:
+        non_cano = [t for t in range(T) if t != cano_t]
+        sel_nc = np.unique(np.linspace(0, len(non_cano) - 1, min(8, len(non_cano)), dtype=int))
+        ts_ref = torch.tensor([non_cano[int(i)] for i in sel_nc], dtype=torch.long, device=device)
+        fg_pts_old = fg.params["means"].detach().clone()
+        tf_old = berries.compute_stem_transforms(ts_ref, fg_pts_old)  # (P, F, 3, 4)
+        fg_world_old = torch.einsum("pfij,pj->pfi", tf_old[..., :3], fg_pts_old) + tf_old[..., 3]
+        c_old = berries.params["centers"].detach()
+        k_use = min(STEM_KNN, c_old.shape[0])
+        dists_sq, idxs_old, _ = knn_points(fg_pts_old[None], c_old[None], K=k_use)
+        sigma = 1.5 * berries.r0_scene
+        w_old = F.softmax(-dists_sq[0] / (2.0 * sigma * sigma + 1e-8), dim=-1)
+
+    offsets = berries.params["offsets"].detach()  # (B, T, 3)
+    deltas = torch.zeros(B, 3, device=device, dtype=offsets.dtype)
+    moved = 0
+    shifts_r0 = []
+    for b in range(B):
+        if berries.promoted[b]:
+            continue
+        ts_b = vis_frames[b]
+        if len(ts_b) < 2 or cano_t in ts_b:
+            continue
+        ts_t = torch.tensor(ts_b, dtype=torch.long, device=device)
+        delta = torch.median(offsets[b, ts_t], dim=0).values
+        norm = float(delta.norm().item())
+        if norm < 0.08 * r0:
+            continue
+        max_shift = 2.5 * r0
+        if norm > max_shift:
+            delta = delta * (max_shift / norm)
+        deltas[b] = delta
+        berries.params["centers"].data[b] += delta
+        berries.params["offsets"].data[b] -= delta[None]
+        berries.params["offsets"].data[b, cano_t] = 0.0
+        berries.centers_init[b].copy_(berries.params["centers"].data[b])
+        moved += 1
+        shifts_r0.append(float(delta.norm().item()) / max(r0, 1e-8))
+
+    if moved > 0 and has_fg:
+        p_cano = fg_pts_old + (deltas[idxs_old[0]] * w_old[:, :, None]).sum(dim=1)
+        for _ in range(2):
+            tf_new = berries.compute_stem_transforms(ts_ref, p_cano)
+            p_inv = torch.einsum("pfji,pfj->pfi", tf_new[..., :3], fg_world_old - tf_new[..., 3])
+            p_cano = torch.median(p_inv, dim=1).values
+        fg.params["means"].data.copy_(p_cano)
+
+    if moved > 0:
+        guru.info(
+            f"Canonical re-centering: shifted {moved}/{B} berries unseen at cano_t "
+            f"(median {np.median(shifts_r0):.2f} r0, max {max(shifts_r0):.2f} r0)"
+        )
+    return moved
+
+
+@torch.no_grad()
+def merge_multiview_duplicate_berries(model, dataset, lut_ids=None, min_mask_px=15):
+    # Deterministic multi-view duplicate merge: only merge non-covisible (or concentric single-frame) pairs
+    # whose 3D ellipsoids reproject onto each other's 2D masks across observed frames.
+    berries = model.berries
+    B = berries.num_berries
+    T = berries.num_frames
+    device = berries.ids.device
+    if B < 2:
+        return {}, torch.arange(B, device=device)
+
+    ids_cur = berries.ids.detach().cpu().numpy().astype(np.int64)
+    id_to_row = {int(bid): i for i, bid in enumerate(ids_cur)}
+    lut_arr = np.asarray(lut_ids, dtype=np.int64) if lut_ids is not None else ids_cur
+
+    # Collect per-berry mask frames and 2D pixel samples
+    mask_frames = [[] for _ in range(B)]
+    mask_xy_cache = {}
+    present = np.zeros((B, T), dtype=bool)
+    for t in range(T):
+        bmap = dataset.get_berry_id_map(t)
+        if bmap is None:
+            continue
+        bmap_np = bmap.cpu().numpy()
+        valid = bmap_np >= 0
+        if not valid.any():
+            continue
+        u_vals, counts = np.unique(bmap_np[valid], return_counts=True)
+        for u_v, cnt in zip(u_vals, counts):
+            if cnt < min_mask_px or u_v >= len(lut_arr):
+                continue
+            row = id_to_row.get(int(lut_arr[int(u_v)]))
+            if row is None:
+                continue
+            present[row, t] = True
+            mask_frames[row].append(t)
+            ys, xs = np.nonzero(bmap_np == int(u_v))
+            if len(xs) > 120:
+                step = max(1, len(xs) // 120)
+                xs, ys = xs[::step], ys[::step]
+            xy = torch.from_numpy(np.column_stack([xs, ys]).astype(np.float32)).to(device)
+            ctr = xy.mean(dim=0)
+            r_px = math.sqrt(float(cnt) / math.pi)
+            mask_xy_cache[(row, t)] = (xy, ctr, r_px)
+
+    shared = present.astype(np.int32) @ present.astype(np.int32).T
+    np.fill_diagonal(shared, 0)
+
+    ov_t, dist_t = canonical_ellipsoid_overlaps(berries)
+    ov_np = ov_t.cpu().numpy()
+    dist_np = dist_t.cpu().numpy()
+    r0 = float(berries.r0_scene.item())
+
+    all_ts = torch.arange(T, device=device)
+    R_all, c_all = berries.world_poses(all_ts)
+    r_all = berries.get_radii().detach()
+
+    candidates = []
+    for i in range(B):
+        for j in range(i + 1, B):
+            n_sh = int(shared[i, j])
+            if n_sh >= 2:
+                # Only merge co-visible pairs if they are truly concentric in 3D and 2D on the shared frames themselves
+                # (e.g. one berry split into two over-segmented masks), never distinct side-by-side neighbors.
+                if ov_np[i, j] < 0.85 and dist_np[i, j] >= 0.70:
+                    continue
+                sh_ts = np.flatnonzero(present[i] & present[j])
+                d3_sh = (c_all[i, sh_ts] - c_all[j, sh_ts]).norm(dim=-1) / max(r0, 1e-8)
+                if float(d3_sh.median().item()) >= 0.55:
+                    continue
+                d2_ratios = []
+                for sh_t in sh_ts:
+                    _, ci, ri = mask_xy_cache[(i, int(sh_t))]
+                    _, cj, rj = mask_xy_cache[(j, int(sh_t))]
+                    d2_ratios.append(float(torch.norm(ci - cj).item()) / max(ri + rj, 1e-4))
+                if float(np.median(d2_ratios)) >= 0.70:
+                    continue
+                candidates.append((float(ov_np[i, j]), float(dist_np[i, j]), i, j, True))
+                continue
+            if n_sh == 1:
+                if ov_np[i, j] < 1.0:
+                    continue
+                sh_t = int(np.flatnonzero(present[i] & present[j])[0])
+                _, ci, ri = mask_xy_cache[(i, sh_t)]
+                _, cj, rj = mask_xy_cache[(j, sh_t)]
+                if float(torch.norm(ci - cj).item()) >= 0.65 * (ri + rj):
+                    continue
+            if ov_np[i, j] >= 0.70 or dist_np[i, j] < 0.85:
+                candidates.append((float(ov_np[i, j]), float(dist_np[i, j]), i, j, False))
+    candidates.sort(key=lambda x: (-x[0], x[1]))
+
+    if not candidates:
+        return {}, torch.arange(B, device=device)
+
+    w2cs = dataset.w2cs.to(device)
+    Ks = dataset.Ks.to(device)
+
+    def check_dir(src_row, tgt_row):
+        frames_tgt = [t for t in mask_frames[tgt_row] if not present[src_row, t]]
+        if not frames_tgt:
+            return 0.0, 0.0
+        sel = np.linspace(0, len(frames_tgt) - 1, min(8, len(frames_tgt)), dtype=int)
+        hits, c_oks = [], []
+        for idx in sel:
+            t = frames_tgt[int(idx)]
+            xy, ctr, r_px = mask_xy_cache[(tgt_row, t)]
+            hf, ok = _project_ellipsoid_mask_overlap(
+                c_all[src_row, t], R_all[src_row, t], r_all[src_row], w2cs[t], Ks[t], xy, ctr, r_px
+            )
+            hits.append(hf)
+            c_oks.append(1.0 if ok else 0.0)
+        return float(np.median(hits)), float(np.mean(c_oks))
+
+    used = set()
+    drop_rows = set()
+    merge_map = {}
+    for ov_v, dist_v, i, j, is_covis_dup in candidates:
+        if i in used or j in used:
+            continue
+        if is_covis_dup:
+            hit_j_on_i, hit_i_on_j = 1.0, 1.0
+        else:
+            hit_j_on_i, cok_j_on_i = check_dir(j, i)
+            hit_i_on_j, cok_i_on_j = check_dir(i, j)
+            same_2d = (
+                hit_j_on_i >= 0.50
+                and hit_i_on_j >= 0.50
+                and cok_j_on_i >= 0.50
+                and cok_i_on_j >= 0.50
+            )
+            concentric_3d = dist_v < 0.45 and min(hit_j_on_i, hit_i_on_j) >= 0.35
+            if not (same_2d or concentric_3d):
+                continue
+        used.add(i)
+        used.add(j)
+        key_i = (len(mask_frames[i]), float(berries.vis_frac[i].item()))
+        key_j = (len(mask_frames[j]), float(berries.vis_frac[j].item()))
+        keeper, dropped = (i, j) if key_i >= key_j else (j, i)
+        drop_rows.add(dropped)
+        merge_map[int(ids_cur[dropped])] = int(ids_cur[keeper])
+        guru.info(
+            f"Multi-view dedup merged berry {int(ids_cur[dropped])} -> {int(ids_cur[keeper])} "
+            f"(ov={ov_v:.2f}r0, dist={dist_v:.2f}r0, 2D hits={hit_j_on_i:.2f}/{hit_i_on_j:.2f}, "
+            f"shared={int(shared[i, j])})"
+        )
+
+    keep_idx = torch.tensor([i for i in range(B) if i not in drop_rows], dtype=torch.long, device=device)
+    if drop_rows:
+        model.berries = model.berries.subset(keep_idx)
+        model.berry_gaussians = model.berry_gaussians.subset(keep_idx)
+    return merge_map, keep_idx
+
+
 def berry_regularization_losses(model, ts):
     berries = model.berries
     surfels = model.berry_gaussians
     stem_tree = getattr(model, "stem_tree", None)
     r0 = berries.r0_scene
 
-    # 1. Collision loss
+    # 1. Collision loss (batch frames + always canonical frame so distinct neighbors separate at cano_t)
     coll = berry_collision_loss(berries, ts, stem_tree=stem_tree)
+    cano_coll = berry_collision_loss(berries, berries.cano_t.view(1), stem_tree=stem_tree)
 
-    # 2. Aspect ratio + soft geometric init anchor (stronger for low-visibility berries)
+    # 2. Aspect ratio + soft geometric init anchor (relaxed for colliding & promoted berries)
     log_r = berries.get_log_radii()
     spread = log_r.max(dim=-1).values - log_r.min(dim=-1).values
     aspect = (F.relu(spread - math.log(ASPECT_FREE_LIMIT)) ** 2).mean()
+    with torch.no_grad():
+        ov_cano, _ = canonical_ellipsoid_overlaps(berries)
+        is_colliding = ov_cano.max(dim=-1).values > 0.20
+    is_prom = berries.promoted
     w_vis = 1.0 + 3.0 * (1.0 - berries.vis_frac)  # (B,)
+    w_c = torch.where(is_prom, torch.zeros_like(w_vis), torch.where(is_colliding, torch.full_like(w_vis, 0.15), w_vis))
+    w_r = torch.where(is_prom, torch.full_like(w_vis, 0.25), w_vis)
+    w_rot = torch.where(is_prom, torch.zeros_like(w_vis), w_vis)
     c_drift = (((berries.params["centers"] - berries.centers_init) / r0) ** 2).sum(dim=-1)
-    r_drift = ((log_r - berries.log_radii_init) ** 2).sum(dim=-1)
+    r_target = torch.where(
+        is_prom[:, None],
+        torch.full_like(log_r, math.log(max(float(r0.item()), 1e-6))),
+        berries.log_radii_init,
+    )
+    r_drift = ((log_r - r_target) ** 2).sum(dim=-1)
     R_drift = ((berries.get_rotmats() - cont_6d_to_rmat(berries.rots_init)) ** 2).sum(dim=(-1, -2))
-    anchor = ((c_drift + 2.0 * r_drift + 0.5 * R_drift) * w_vis).mean()
+    anchor = (c_drift * w_c + 2.0 * r_drift * w_r + 0.5 * R_drift * w_rot).mean()
 
     # 3. Motion smoothness on total world berry trajectories + shared bases + residual size + ARAP
     all_ts = torch.arange(berries.num_frames, device=r0.device)
@@ -856,9 +1268,18 @@ def berry_regularization_losses(model, ts):
         )
     else:
         smooth_bases = r0.new_tensor(0.0)
-    offsets, turns = berries.params["offsets"], berries.params["turns"]
-    smooth_res = compute_se3_smoothness_loss(turns, offsets / r0)
-    small_res = (((offsets / r0) ** 2).sum(dim=-1).mean() + (turns ** 2).sum(dim=-1).mean())
+    if stem_tree is not None:
+        eff_turns, eff_offsets = berries.get_effective_residuals(all_ts, cap_stage4=True)
+        smooth_res = compute_se3_smoothness_loss(eff_turns, eff_offsets / r0)
+        small_eff = (((eff_offsets / r0) ** 2).sum(dim=-1).mean() + (eff_turns ** 2).sum(dim=-1).mean())
+        small_raw = (((berries.params["offsets"] / r0) ** 2).sum(dim=-1).mean() + (berries.params["turns"] ** 2).sum(dim=-1).mean())
+        small_res = 0.7 * small_eff + 0.3 * small_raw
+        offset_mean = r0.new_tensor(0.0)
+    else:
+        offsets, turns = berries.params["offsets"], berries.params["turns"]
+        smooth_res = compute_se3_smoothness_loss(turns, offsets / r0)
+        small_res = (((offsets / r0) ** 2).sum(dim=-1).mean() + (turns ** 2).sum(dim=-1).mean())
+        offset_mean = ((offsets.mean(dim=1) / r0) ** 2).sum(dim=-1).mean()
 
     curve_ts = torch.arange(0, berries.num_frames, max(1, berries.num_frames // 5), device=r0.device)
     curve = berries.transforms(curve_ts, stem_tree=stem_tree)
@@ -873,12 +1294,14 @@ def berry_regularization_losses(model, ts):
 
     return {
         "coll": coll,
+        "cano_coll": cano_coll,
         "aspect": aspect,
         "anchor": anchor,
         "smooth_world": smooth_world,
         "smooth_bases": smooth_bases,
         "smooth_res": smooth_res,
         "small_res": small_res,
+        "offset_mean": offset_mean,
         "arap": arap,
         "surfel_color": surfel_color_smooth,
         "surfel_geom": surfel_geom_reg,
@@ -1045,6 +1468,609 @@ def spawn_stage2_stem_gaussians(model, dataset, max_points=2500, alpha_thresh=0.
     }
 
 
+def _ellipsoid_clearance_ok(c_cand, r_cand, c_exist, R_exist, r_exist, r0, max_ov_r0=0.45):
+    # Return True if spherical candidate (c_cand, r_cand) has directional overlap <= max_ov_r0 with all existing berries
+    if c_exist.shape[0] == 0:
+        return True
+    diff = c_cand[None] - c_exist  # (B, 3)
+    dist = torch.sqrt((diff * diff).sum(dim=-1).clamp_min(1e-12))
+    r_max = r_exist.max(dim=-1).values
+    near = dist < (r_max + r_cand) * 1.1
+    if not near.any():
+        return True
+    d_vec = diff[near]
+    d_val = dist[near]
+    d_hat = d_vec / d_val[:, None]
+    R_n = R_exist[near]
+    r_n = r_exist[near].clamp_min(1e-6)
+    loc_d = torch.einsum("pji,pj->pi", R_n, d_hat) / r_n
+    rad_e = torch.rsqrt((loc_d * loc_d).sum(dim=-1).clamp_min(1e-8))
+    ov = (rad_e + r_cand - d_val) / max(r0, 1e-8)
+    return bool((ov <= max_ov_r0).all().item())
+
+
+@torch.no_grad()
+def _warp_world_to_cano(berries, t, pts_world, c_t=None):
+    # Invert BerrySet stem motion at frame t using nearest berry + 1 fixed-point step
+    device = pts_world.device
+    ts_t = torch.tensor([int(t)], device=device)
+    if c_t is None:
+        _, c_t = berries.world_poses(ts_t)
+        c_t = c_t[:, 0]
+    _, nn_b, _ = knn_points(pts_world[None], c_t[None], K=1)
+    nn_b = nn_b[0, :, 0]
+    T_bt = berries.transforms(ts_t)[:, 0]  # (B, 3, 4)
+    p_cano = torch.einsum("pji,pj->pi", T_bt[nn_b, :, :3], pts_world - T_bt[nn_b, :, 3])
+    # Refine once with exact kNN DQB stem transform
+    T_p = berries.compute_stem_transforms(ts_t, p_cano)[:, 0]  # (P, 3, 4)
+    p_cano = torch.einsum("pji,pj->pi", T_p[:, :, :3], pts_world - T_p[:, :, 3])
+    return p_cano
+
+
+@torch.no_grad()
+def propose_missed_berries(model, dataset, max_promote=60, device="cuda"):
+    # Hybrid 2D+3D visible berry discovery inside 4DGS:
+    # Stream 1: lift uncovered raw GrapeSAM 2D masks onto converged stems_fg 3D depth across views.
+    # Stream 2: pack r0-scale candidates onto remaining dense, non-1D opaque stems_fg surface blobs.
+    berries = model.berries
+    T = dataset.num_frames
+    W, H = dataset.get_img_wh()
+    r0 = float(berries.r0_scene.item())
+    c_exist = berries.params["centers"].detach()
+    R_exist = berries.get_rotmats().detach()
+    r_exist = berries.get_radii().detach().clamp_min(1e-6)
+
+    sample_ts = np.unique(np.linspace(0, T - 1, min(24, T), dtype=int)).tolist()
+    check_ts = np.unique(np.linspace(0, T - 1, min(16, T), dtype=int)).tolist()
+    check_cl = torch.stack(
+        [(dataset.get_mask(t) == 1) | (dataset.get_ignore_mask(t) > 0.5) for t in check_ts]
+    ).to(device)
+    check_K = dataset.Ks[check_ts].to(device)
+    check_w2c = dataset.w2cs[check_ts].to(device)
+    check_ts_t = torch.tensor(check_ts, device=device)
+
+    raw_berry_dir = Path(dataset.data_dir).parent / "berries" / "ego"
+    has_raw = raw_berry_dir.is_dir()
+
+    # Cache per-frame uncovered maps, depth_fg, and Stream-1 2D mask observations
+    frame_cache = {}
+    obs_2d = []  # list of dicts: c_cano (3,), r, rgb (3,), t, score
+    for t in sample_ts:
+        w2c = dataset.w2cs[t].to(device)
+        K = dataset.Ks[t].to(device)
+        c2w = torch.linalg.inv(w2c)
+        K_inv = torch.linalg.inv(K)
+        img = dataset.get_image(t).to(device)
+        tri_mask = dataset.get_mask(t).to(device)
+        ignore = dataset.get_ignore_mask(t).to(device)
+        valid_cl = (tri_mask == 1) & (ignore < 0.5)
+        if not valid_cl.any():
+            continue
+
+        ren_b = model.render(t, w2c[None], K[None], (W, H), berries_only=True, return_depth=True)
+        acc_b = ren_b["acc"][0, ..., 0]
+        depth_b = ren_b["depth"][0, ..., 0]
+        ren_s = model.render(t, w2c[None], K[None], (W, H), stems_only=True, return_depth=True)
+        acc_s = ren_s["acc"][0, ..., 0]
+        depth_s = ren_s["depth"][0, ..., 0]
+        # Uncovered by existing berries: either silhouette gap (acc_b < 0.45) OR stems_fg renders in front
+        # of the nearest existing berry (missing front berry sitting in front of existing backside berries).
+        front_stem = (acc_s > 0.30) & (depth_s > 1e-4) & ((acc_b < 0.45) | (depth_s < depth_b - 0.15 * r0))
+        uncov = valid_cl & front_stem
+        frame_cache[t] = (valid_cl, acc_b, depth_b, uncov, w2c, K, c2w)
+
+        if not has_raw or not uncov.any():
+            continue
+
+        stem = dataset.frame_names[t].split("_")[-1]
+        raw_path = raw_berry_dir / f"{stem}.png"
+        if not raw_path.is_file():
+            continue
+        raw_lab = cv2.imread(str(raw_path), cv2.IMREAD_UNCHANGED)
+        if raw_lab is None:
+            continue
+        if raw_lab.shape[:2] != (H, W):
+            raw_lab = cv2.resize(raw_lab, (W, H), interpolation=cv2.INTER_NEAREST)
+
+        ts_t = torch.tensor([t], device=device)
+        _, c_t = berries.world_poses(ts_t)
+        c_t = c_t[:, 0]
+        c_cam = torch.einsum("ij,bj->bi", w2c[:3, :3], c_t) + w2c[:3, 3]
+        z_med = float(torch.median(c_cam[:, 2]).item())
+        z_lo = float(torch.quantile(c_cam[:, 2], 0.05).item()) - 2.2 * r0
+        z_hi = float(torch.quantile(c_cam[:, 2], 0.95).item()) + 2.2 * r0
+        fx = float(K[0, 0].item())
+        r_px_med = r0 * fx / max(z_med, 1e-4)
+        area_nom = math.pi * r_px_med * r_px_med
+        area_min = max(20.0, 0.18 * area_nom)
+        area_max = max(120.0, 2.8 * area_nom)
+
+        raw_t = torch.from_numpy(raw_lab.astype(np.int64)).to(device)
+        u_labs = torch.unique(raw_t[uncov])
+        for lab_v in u_labs.tolist():
+            if lab_v <= 0:
+                continue
+            m = raw_t == lab_v
+            area = float(m.sum().item())
+            if area < area_min or area > area_max:
+                continue
+            m_valid = m & valid_cl
+            n_m_valid = float(m_valid.sum().item())
+            if n_m_valid < 0.60 * area:
+                continue
+            m_uncov = m_valid & ((acc_b < 0.45) | front_stem)
+            n_uncov = float(m_uncov.sum().item())
+            if n_uncov < 0.35 * n_m_valid:
+                continue
+            m_fg = m_uncov & (acc_s > 0.25) & (depth_s > 1e-4)
+            if int(m_fg.sum().item()) < 8:
+                continue
+
+            ys_d, xs_d = torch.where(m_fg)
+            z_front = float(torch.median(depth_s[ys_d, xs_d]).item())
+            z_front = max(max(1e-4, z_lo), min(z_hi, z_front))
+
+            # Use the full valid GrapeSAM mask centroid so partial neighbor overlap does not bias the center
+            ys_m, xs_m = torch.where(m_valid)
+            u_mid = float(xs_m.float().median().item())
+            v_mid = float(ys_m.float().median().item())
+
+            r_est = math.sqrt(area / math.pi) * z_front / max(fx, 1e-4)
+            r_est = max(0.72 * r0, min(1.25 * r0, r_est))
+            ray_z1 = K_inv @ c_t.new_tensor([u_mid, v_mid, 1.0])
+            p_cam = ray_z1 * z_front + F.normalize(ray_z1, dim=0) * (0.85 * r_est)
+            p_w = (c2w[:3, :3] @ p_cam + c2w[:3, 3])[None]
+            p_cano = _warp_world_to_cano(berries, t, p_w, c_t=c_t)[0]
+            rgb_est = torch.median(img[m_uncov], dim=0).values
+            obs_2d.append(
+                {
+                    "c": p_cano,
+                    "r": r_est,
+                    "rgb": rgb_est,
+                    "t": t,
+                    "score": n_uncov,
+                }
+            )
+
+    # Cluster Stream-1 multi-view 2D observations into canonical 3D berry candidates
+    candidates = []
+    if obs_2d:
+        obs_2d.sort(key=lambda d: -d["score"])
+        clusters = []
+        for ob in obs_2d:
+            best_ci = -1
+            best_d = 1.15 * r0
+            for ci, cl in enumerate(clusters):
+                d = float(torch.norm(ob["c"] - cl["c_med"]).item())
+                if d < best_d:
+                    best_d = d
+                    best_ci = ci
+            if best_ci >= 0:
+                cl = clusters[best_ci]
+                cl["items"].append(ob)
+                cl["c_med"] = torch.median(torch.stack([x["c"] for x in cl["items"]]), dim=0).values
+            else:
+                clusters.append({"items": [ob], "c_med": ob["c"]})
+
+        for cl in clusters:
+            items = cl["items"]
+            distinct_ts = {x["t"] for x in items}
+            if len(distinct_ts) < 2:
+                continue
+            c_med = torch.median(torch.stack([x["c"] for x in items]), dim=0).values
+            r_med = float(np.median([x["r"] for x in items]))
+            rgb_med = torch.median(torch.stack([x["rgb"] for x in items]), dim=0).values
+            if not _ellipsoid_clearance_ok(c_med, r_med, c_exist, R_exist, r_exist, r0, max_ov_r0=0.45):
+                continue
+            candidates.append(
+                {
+                    "c": c_med,
+                    "r": r_med,
+                    "rgb": rgb_med,
+                    "source": "2d_mask",
+                    "priority": 2,
+                    "score": float(len(distinct_ts)) * 1000.0 + sum(x["score"] for x in items),
+                }
+            )
+
+    n_stream1_raw = len(candidates)
+
+    # Stream 2: 3D stems_fg surface fallback for berries GrapeSAM missed completely
+    if model.fg is not None and model.fg.num_gaussians >= 12 and frame_cache:
+        fg_op = model.fg.get_opacities().detach()
+        keep_op = fg_op > 0.25
+        if int(keep_op.sum().item()) >= 12:
+            fg_pts = model.fg.params["means"].detach()[keep_op]
+            fg_w = fg_op[keep_op]
+            fg_rgb = model.fg.get_colors().detach()[keep_op]
+
+            # Keep points near the cluster, outside existing berries
+            d_ex_sq, _, _ = knn_points(fg_pts[None], c_exist[None], K=1)
+            near_cl = d_ex_sq[0, :, 0] <= (2.4 * r0) ** 2
+            fg_pts = fg_pts[near_cl]
+            fg_w = fg_w[near_cl]
+            fg_rgb = fg_rgb[near_cl]
+
+            if fg_pts.shape[0] >= 12:
+                # Filter to points actually observed on >= 2 sampled frames' uncovered regions and accumulate view dir
+                ts_fc = sorted(frame_cache.keys())
+                ts_fc_t = torch.tensor(ts_fc, device=device)
+                transfms_fc = berries.compute_stem_transforms(ts_fc_t, fg_pts)  # (P, F, 3, 4)
+                uncov_hits = torch.zeros(fg_pts.shape[0], device=device, dtype=torch.int32)
+                view_dir_sum = torch.zeros_like(fg_pts)
+                for fi, t in enumerate(ts_fc):
+                    _, acc_b, depth_b, uncov, w2c, K, c2w = frame_cache[t]
+                    R_tf = transfms_fc[:, fi, :, :3]
+                    t_tf = transfms_fc[:, fi, :, 3]
+                    pw = torch.einsum("pij,pj->pi", R_tf, fg_pts) + t_tf
+                    pc = torch.einsum("ij,pj->pi", w2c[:3, :3], pw) + w2c[:3, 3]
+                    uv = torch.einsum("ij,pj->pi", K, pc)
+                    u_px = (uv[:, 0] / uv[:, 2].clamp_min(1e-6)).round().long()
+                    v_px = (uv[:, 1] / uv[:, 2].clamp_min(1e-6)).round().long()
+                    inb = (pc[:, 2] > 1e-4) & (u_px >= 0) & (u_px < W) & (v_px >= 0) & (v_px < H)
+                    if not inb.any():
+                        continue
+                    idx_in = torch.where(inb)[0]
+                    vs = v_px[idx_in]
+                    us = u_px[idx_in]
+                    in_front = (acc_b[vs, us] < 0.45) | (pc[idx_in, 2] < depth_b[vs, us] - 0.10 * r0)
+                    hit = uncov[vs, us] & in_front
+                    if not hit.any():
+                        continue
+                    idx_h = idx_in[hit]
+                    uncov_hits[idx_h] += 1
+                    cam_w = c2w[:3, 3]
+                    ray_w = F.normalize(pw[idx_h] - cam_w[None], dim=-1)  # camera -> point (inward)
+                    ray_cano = torch.einsum("pji,pj->pi", R_tf[idx_h], ray_w)
+                    view_dir_sum[idx_h] += ray_cano
+
+                valid_fg = uncov_hits >= 2
+                fg_pts = fg_pts[valid_fg]
+                fg_w = fg_w[valid_fg]
+                fg_rgb = fg_rgb[valid_fg]
+                fg_vdir = F.normalize(view_dir_sum[valid_fg], dim=-1)
+
+                # Exclude points inside existing berries or already explained by Stream-1 candidates
+                if fg_pts.shape[0] >= 8:
+                    diff_ex = fg_pts[:, None, :] - c_exist[None, :, :]
+                    loc_ex = torch.einsum("bji,pbj->pbi", R_exist, diff_ex) / r_exist[None, :, :]
+                    mahal_min = loc_ex.norm(dim=-1).min(dim=1).values
+                    avail = mahal_min > 1.02
+                    if candidates:
+                        c_s1 = torch.stack([x["c"] for x in candidates])
+                        avail &= torch.cdist(fg_pts, c_s1).min(dim=1).values > 1.30 * r0
+
+                    dmat_fg = torch.cdist(fg_pts, fg_pts)
+                    while int(avail.sum().item()) >= 8:
+                        idx_av = torch.where(avail)[0]
+                        sub_d = dmat_fg[idx_av][:, idx_av]
+                        in_ball = sub_d < (0.85 * r0)
+                        dens = (in_ball.float() * fg_w[idx_av][None]).sum(dim=1)
+                        best_local = int(dens.argmax().item())
+                        peak_i = int(idx_av[best_local].item())
+                        nbr_mask = avail & (dmat_fg[peak_i] < (0.92 * r0))
+                        n_nbr = int(nbr_mask.sum().item())
+                        w_sum = float(fg_w[nbr_mask].sum().item())
+                        if n_nbr < 8 or w_sum < 3.5:
+                            break
+
+                        pts_n = fg_pts[nbr_mask]
+                        w_n = fg_w[nbr_mask]
+                        c_surf = (pts_n * w_n[:, None]).sum(dim=0) / w_n.sum().clamp_min(1e-6)
+                        centered = pts_n - c_surf[None]
+                        svals = torch.linalg.svdvals(centered) / math.sqrt(float(n_nbr))
+                        # Reject 1D thin stems/pedicels (require 2D surface extent)
+                        is_surface = (
+                            svals.numel() >= 2
+                            and float(svals[0].item()) >= 0.20 * r0
+                            and float(svals[1].item()) >= 0.15 * r0
+                        )
+                        if is_surface:
+                            d_in = F.normalize(fg_vdir[nbr_mask].mean(dim=0), dim=0)
+                            r_prop = 0.92 * r0
+                            c_prop = None
+                            for step_f in (0.65, 0.40, 0.20, 0.0):
+                                c_try = c_surf + step_f * r0 * d_in
+                                if _ellipsoid_clearance_ok(c_try, r_prop, c_exist, R_exist, r_exist, r0, max_ov_r0=0.45):
+                                    c_prop = c_try
+                                    break
+                            if c_prop is not None:
+                                rgb_prop = torch.median(fg_rgb[nbr_mask], dim=0).values
+                                candidates.append(
+                                    {
+                                        "c": c_prop,
+                                        "r": r_prop,
+                                        "rgb": rgb_prop,
+                                        "source": "3d_fg",
+                                        "priority": 1,
+                                        "score": w_sum,
+                                    }
+                                )
+                                avail &= dmat_fg[peak_i] >= (1.35 * r0)
+                                avail &= (fg_pts - c_prop[None]).norm(dim=-1) >= (1.35 * r0)
+                                continue
+                        avail &= ~nbr_mask
+
+    if not candidates:
+        guru.info("Berry promotion: found 0 missed-berry candidates")
+        return None
+
+    # Multi-view visual-hull + uncovered-footprint verification on all candidates
+    c_all_cand = torch.stack([x["c"] for x in candidates])  # (C, 3)
+    tf_chk = berries.compute_stem_transforms(check_ts_t, c_all_cand)  # (C, Tc, 3, 4)
+    pw_chk = torch.einsum("ctij,cj->cti", tf_chk[..., :3], c_all_cand) + tf_chk[..., 3]
+    pc_chk = torch.einsum("tij,ctj->cti", check_w2c[:, :3, :3], pw_chk) + check_w2c[None, :, :3, 3]
+    uv_chk = torch.einsum("tij,ctj->cti", check_K, pc_chk)
+    u_chk = (uv_chk[..., 0] / uv_chk[..., 2].clamp_min(1e-6)).round().long()
+    v_chk = (uv_chk[..., 1] / uv_chk[..., 2].clamp_min(1e-6)).round().long()
+    inb_chk = (pc_chk[..., 2] > 1e-4) & (u_chk >= 0) & (u_chk < W) & (v_chk >= 0) & (v_chk < H)
+    t_grid = torch.arange(len(check_ts), device=device)[None].expand_as(u_chk)
+    in_cl_chk = torch.zeros_like(inb_chk)
+    in_cl_chk[inb_chk] = check_cl[t_grid[inb_chk], v_chk[inb_chk], u_chk[inb_chk]]
+    vh_frac = in_cl_chk.float().sum(dim=-1) / inb_chk.float().sum(dim=-1).clamp_min(1.0)
+
+    # Check how many sampled frames each candidate projects onto uncovered valid cluster pixels
+    ts_fc = sorted(frame_cache.keys())
+    ts_fc_t = torch.tensor(ts_fc, device=device)
+    tf_fc = berries.compute_stem_transforms(ts_fc_t, c_all_cand)
+    r_all_cand = torch.tensor([x["r"] for x in candidates], dtype=torch.float32, device=device)
+    uncov_views = torch.zeros(len(candidates), device=device, dtype=torch.int32)
+    for fi, t in enumerate(ts_fc):
+        valid_cl, acc_b, depth_b, _, w2c, K, _ = frame_cache[t]
+        pw = torch.einsum("cij,cj->ci", tf_fc[:, fi, :, :3], c_all_cand) + tf_fc[:, fi, :, 3]
+        pc = torch.einsum("ij,cj->ci", w2c[:3, :3], pw) + w2c[:3, 3]
+        uv = torch.einsum("ij,cj->ci", K, pc)
+        u_px = (uv[:, 0] / uv[:, 2].clamp_min(1e-6)).round().long()
+        v_px = (uv[:, 1] / uv[:, 2].clamp_min(1e-6)).round().long()
+        inb = (pc[:, 2] > 1e-4) & (u_px >= 0) & (u_px < W) & (v_px >= 0) & (v_px < H)
+        if not inb.any():
+            continue
+        idx_in = torch.where(inb)[0]
+        vs = v_px[idx_in]
+        us = u_px[idx_in]
+        in_front = (acc_b[vs, us] < 0.65) | (pc[idx_in, 2] - 0.45 * r_all_cand[idx_in] < depth_b[vs, us])
+        on_uncov = valid_cl[vs, us] & in_front
+        uncov_views[idx_in[on_uncov]] += 1
+
+    filtered = []
+    for ci, cand in enumerate(candidates):
+        if float(vh_frac[ci].item()) < 0.80:
+            continue
+        if int(uncov_views[ci].item()) < 2:
+            continue
+        cand["vis_frac"] = float(uncov_views[ci].item()) / max(len(ts_fc), 1)
+        filtered.append(cand)
+
+    if not filtered:
+        guru.info("Berry promotion: 0 candidates passed visual-hull + uncovered-view checks")
+        return None
+
+    # Greedy 3D NMS prioritizing Stream-1 2D-seeded candidates
+    filtered.sort(key=lambda x: (-x["priority"], -x["score"]))
+    accepted = []
+    for cand in filtered:
+        if len(accepted) >= int(max_promote):
+            break
+        if accepted:
+            c_acc = torch.stack([x["c"] for x in accepted])
+            if float(torch.cdist(cand["c"][None], c_acc).min().item()) < 1.40 * r0:
+                continue
+        accepted.append(cand)
+
+    if not accepted:
+        return None
+
+    n_new = len(accepted)
+    n_s1 = sum(1 for x in accepted if x["source"] == "2d_mask")
+    n_s2 = n_new - n_s1
+    new_centers = torch.stack([x["c"] for x in accepted]).to(device)
+    new_radii = torch.tensor([[x["r"], x["r"], x["r"]] for x in accepted], dtype=torch.float32, device=device)
+    id_rot6 = torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=torch.float32, device=device)
+    new_rots = id_rot6[None].repeat(n_new, 1)
+    new_vis_frac = torch.tensor([x["vis_frac"] for x in accepted], dtype=torch.float32, device=device)
+    max_id = int(berries.ids.max().item()) if berries.num_berries > 0 else 0
+    new_ids = torch.arange(max_id + 1, max_id + 1 + n_new, dtype=torch.long, device=device)
+
+    # Interpolate shared basis_coefs smoothly from nearest existing berries
+    k_nn = min(STEM_KNN, c_exist.shape[0])
+    d_sq, nn_idx, _ = knn_points(new_centers[None], c_exist[None], K=k_nn)
+    sigma = 1.5 * r0
+    w_nn = F.softmax(-d_sq[0] / (2.0 * sigma * sigma + 1e-8), dim=-1)  # (n_new, k_nn)
+    orig_bcoefs = berries.params["basis_coefs"].detach()
+    new_basis_coefs = (orig_bcoefs[nn_idx[0]] * w_nn[:, :, None]).sum(dim=1)
+    new_offsets = torch.zeros(n_new, T, 3, dtype=torch.float32, device=device)
+    new_turns = torch.zeros(n_new, T, 3, dtype=torch.float32, device=device)
+
+    # De-light initial median RGB by ambient SH irradiance so initial shaded color matches closely
+    rgb_raw = torch.stack([x["rgb"] for x in accepted]).to(device)
+    if model.berry_lighting is not None:
+        amb = model.berry_lighting.params["sh_irrad"][0].detach().clamp(0.45, 1.8)
+        alb_init = (rgb_raw / amb[None]).clamp(0.03, 0.97)
+    else:
+        alb_init = rgb_raw.clamp(0.03, 0.97)
+    new_base_colors = torch.logit(alb_init)
+
+    guru.info(
+        f"Berry promotion: accepted {n_new} new berries "
+        f"(2D-seeded={n_s1} from {n_stream1_raw} raw, 3D-fg={n_s2})"
+    )
+    return {
+        "ids": new_ids,
+        "centers": new_centers,
+        "rots": new_rots,
+        "radii": new_radii,
+        "vis_frac": new_vis_frac,
+        "basis_coefs": new_basis_coefs,
+        "offsets": new_offsets,
+        "turns": new_turns,
+        "base_colors": new_base_colors,
+    }
+
+
+@torch.no_grad()
+def prune_promoted_berries(model, dataset, device="cuda"):
+    # Balanced, cultivar-agnostic pruning of promoted berries after joint 4DGS verification:
+    # checks geometry, collision, silhouette spill, counterfactual photometric gain, and soft cluster palette.
+    berries = model.berries
+    surfels = model.berry_gaussians
+    prom_idx = torch.where(berries.promoted)[0]
+    if prom_idx.numel() == 0:
+        return torch.arange(berries.num_berries, device=device), 0
+
+    B = berries.num_berries
+    P = int(prom_idx.numel())
+    orig_mask = ~berries.promoted
+    orig_idx = torch.where(orig_mask)[0]
+    T = dataset.num_frames
+    W, H = dataset.get_img_wh()
+    r0 = float(berries.r0_scene.item())
+
+    # 1. Multi-view counterfactual photometric + exact per-promoted-berry alpha footprint (chunked <= 16 ch for gsplat)
+    eval_ts = np.unique(np.linspace(0, T - 1, min(20, T), dtype=int)).tolist()
+    chunk_size = 15
+    orig_g_mask = (~berries.promoted[surfels.berry_index]).float()[:, None]  # (G_berry, 1)
+
+    # Filter mask excluding promoted berries for baseline orig-berries + BG render
+    n_pre = model.fg.num_gaussians + model.num_stem_gaussians
+    n_berry = model.num_berry_gaussians
+    keep_orig_g = torch.ones(model.num_gaussians, dtype=torch.bool, device=device)
+    keep_orig_g[n_pre : n_pre + n_berry] = ~berries.promoted[surfels.berry_index]
+
+    vis_frames = np.zeros(P, dtype=np.int32)
+    tot_vis_px = np.zeros(P, dtype=np.float64)
+    tot_spill_px = np.zeros(P, dtype=np.float64)
+    tot_uncov_px = np.zeros(P, dtype=np.float64)
+    err_with_sum = np.zeros(P, dtype=np.float64)
+    err_without_sum = np.zeros(P, dtype=np.float64)
+
+    for t in eval_ts:
+        w2c = dataset.w2cs[t].to(device)
+        K = dataset.Ks[t].to(device)
+        img_gt = dataset.get_image(t).to(device)
+        tri_mask = dataset.get_mask(t).to(device)
+        ignore = dataset.get_ignore_mask(t).to(device)
+        valid_cl = (tri_mask == 1) & (ignore < 0.5)
+        cl_or_ign = (tri_mask == 1) | (ignore > 0.5)
+
+        ren_all = model.render(t, w2c[None], K[None], (W, H), bg_color=1.0)
+        img_all = ren_all["img"][0].clamp(0.0, 1.0)
+        ren_orig = model.render(t, w2c[None], K[None], (W, H), bg_color=1.0, filter_mask=keep_orig_g)
+        img_orig = ren_orig["img"][0].clamp(0.0, 1.0)
+
+        l1_all = (img_all - img_gt).abs().mean(dim=-1)  # (H, W)
+        l1_orig = (img_orig - img_gt).abs().mean(dim=-1)  # (H, W)
+
+        alpha_orig = None
+        for c0 in range(0, P, chunk_size):
+            c1 = min(P, c0 + chunk_size)
+            n_c = c1 - c0
+            feats = torch.zeros((surfels.num_gaussians, n_c + 1), dtype=torch.float32, device=device)
+            feats[:, 0:1] = orig_g_mask
+            for k_c in range(n_c):
+                b_row = int(prom_idx[c0 + k_c].item())
+                feats[surfels.berry_index == b_row, k_c + 1] = 1.0
+            ren_ch = model.render(
+                t, w2c[None], K[None], (W, H), berries_only=True, bg_color=0.0, colors_override=feats
+            )
+            ch_map = ren_ch["img"][0]
+            if alpha_orig is None:
+                alpha_orig = ch_map[..., 0]
+            for k_c in range(n_c):
+                pi = c0 + k_c
+                ap = ch_map[..., k_c + 1]
+                vis_p = ap > 0.35
+                n_vis = int(vis_p.sum().item())
+                if n_vis == 0:
+                    continue
+                tot_vis_px[pi] += n_vis
+                tot_spill_px[pi] += float((vis_p & ~cl_or_ign).sum().item())
+                vis_cl = vis_p & valid_cl
+                if int(vis_cl.sum().item()) >= 10:
+                    vis_frames[pi] += 1
+                uncov_p = vis_cl & (alpha_orig < 0.50)
+                n_u = int(uncov_p.sum().item())
+                if n_u > 0:
+                    tot_uncov_px[pi] += n_u
+                    err_with_sum[pi] += float(l1_all[uncov_p].sum().item())
+                    err_without_sum[pi] += float(l1_orig[uncov_p].sum().item())
+
+    # 2. Geometry, collision, and cultivar-agnostic palette statistics
+    radii = berries.get_radii().detach()
+    r_vol = torch.exp(radii.clamp_min(1e-6).log().mean(dim=-1)) / max(r0, 1e-8)
+    aspect = radii.max(dim=-1).values / radii.min(dim=-1).values.clamp_min(1e-6)
+    ov_cano, _ = canonical_ellipsoid_overlaps(berries)
+
+    albedo_all = torch.sigmoid(surfels.params["base_colors"].detach())  # (B, 3)
+    luma_all = 0.299 * albedo_all[:, 0] + 0.587 * albedo_all[:, 1] + 0.114 * albedo_all[:, 2]
+    orig_alb = albedo_all[orig_idx] if orig_idx.numel() > 0 else albedo_all
+    med_orig_luma = float(torch.median(luma_all[orig_idx]).item()) if orig_idx.numel() > 0 else 0.4
+
+    keep_prom = np.ones(P, dtype=bool)
+    prom_score = np.zeros(P, dtype=np.float64)
+    reasons_count = {}
+
+    def _reject(pi, reason):
+        keep_prom[pi] = False
+        reasons_count[reason] = reasons_count.get(reason, 0) + 1
+
+    for pi in range(P):
+        b = int(prom_idx[pi].item())
+        rv = float(r_vol[b].item())
+        asp = float(aspect[b].item())
+        if rv < 0.55 or rv > 1.50 or asp > 1.65:
+            _reject(pi, "geom")
+            continue
+        if orig_idx.numel() > 0 and float(ov_cano[b, orig_idx].max().item()) > 0.45:
+            _reject(pi, "coll_orig")
+            continue
+        if vis_frames[pi] < 2 or tot_uncov_px[pi] < 40:
+            _reject(pi, "low_vis")
+            continue
+        spill = tot_spill_px[pi] / max(tot_vis_px[pi], 1.0)
+        if spill > 0.22:
+            _reject(pi, "spill")
+            continue
+        err_w = err_with_sum[pi] / max(tot_uncov_px[pi], 1.0)
+        err_wo = err_without_sum[pi] / max(tot_uncov_px[pi], 1.0)
+        gain = err_wo - err_w
+        if err_w > 0.14 or (gain < 0.005 and err_w > 0.075):
+            _reject(pi, "photo")
+            continue
+        luma_p = float(luma_all[b].item())
+        k_pal = min(3, orig_alb.shape[0])
+        d_pal = float(torch.topk((orig_alb - albedo_all[b][None]).norm(dim=-1), k_pal, largest=False).values.mean().item())
+        if (luma_p < 0.10 and luma_p < 0.35 * med_orig_luma) or (d_pal > 0.28 and gain < 0.04):
+            _reject(pi, "palette")
+            continue
+        prom_score[pi] = max(gain, 0.002) * math.sqrt(tot_uncov_px[pi])
+
+    # 3. Resolve promoted-vs-promoted overlaps by keeping higher-scoring berry
+    surv_p = [pi for pi in range(P) if keep_prom[pi]]
+    surv_p.sort(key=lambda pi: -prom_score[pi])
+    final_prom = []
+    for pi in surv_p:
+        b = int(prom_idx[pi].item())
+        if any(float(ov_cano[b, int(prom_idx[pj].item())].item()) > 0.45 for pj in final_prom):
+            _reject(pi, "coll_prom")
+            continue
+        final_prom.append(pi)
+
+    keep_mask = torch.ones(B, dtype=torch.bool, device=device)
+    for pi in range(P):
+        if not keep_prom[pi]:
+            keep_mask[int(prom_idx[pi].item())] = False
+    keep_idx = torch.where(keep_mask)[0]
+    n_pruned = int(B - keep_idx.numel())
+    guru.info(
+        f"Promoted berry pruning: kept {len(final_prom)}/{P} promoted berries "
+        f"(pruned {n_pruned}: {reasons_count})"
+    )
+    if n_pruned > 0:
+        model.berries = model.berries.subset(keep_idx)
+        model.berry_gaussians = model.berry_gaussians.subset(keep_idx)
+    return keep_idx, n_pruned
+
+
 def write_ply(path, points, colors):
     cols_u8 = np.clip(np.round(colors * 255.0), 0, 255).astype(np.uint8)
     header = (
@@ -1057,9 +2083,9 @@ def write_ply(path, points, colors):
 
 
 @torch.no_grad()
-def export_berry_outputs(model, dataset, berries_npz_path, export_dir):
-    # Export refined berries_refined.npz (exact berries.npz schema in original COLMAP world coords),
-    # Stage-2 stems_fg.npz + stems_fg.ply, and geometry diagnostics.json.
+def export_berry_outputs(model, dataset, berries_npz_path, export_dir, merge_map=None, promote_stats=None):
+    # Export refined berries_refined.npz (exact berries.npz schema in original COLMAP world coords, extended
+    # cleanly for promoted berries), updated per-frame 2D berry ID maps, stems_fg.npz/ply, and diagnostics.json.
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
     berries = model.berries
@@ -1119,22 +2145,204 @@ def export_berry_outputs(model, dataset, berries_npz_path, export_dir):
     G_inv = np.linalg.inv(G_colmap)
     x_cluster = (np.einsum("tij,btj->bti", G_inv[:, :3, :3], c_colmap) + G_inv[None, :, :3, 3]).astype(np.float32)
 
-    refined = dict(orig)
     kept_ids = berries.ids.cpu().numpy().astype(orig["ids"].dtype)
-    if len(kept_ids) != len(orig["ids"]) or not np.array_equal(kept_ids, orig["ids"]):
-        id_to_orig = {int(bid): i for i, bid in enumerate(orig["ids"])}
-        perm_orig = np.array([id_to_orig[int(bid)] for bid in kept_ids], dtype=np.int64)
-        B_orig = len(orig["ids"])
+    promoted_np = berries.promoted.detach().cpu().numpy().astype(bool)
+    id_to_orig = {int(bid): i for i, bid in enumerate(orig["ids"])}
+    B_orig = len(orig["ids"])
+    orig_rows = np.array([id_to_orig.get(int(bid), -1) for bid in kept_ids], dtype=np.int64)
+    has_new = bool((orig_rows < 0).any())
+
+    # Render exact visibility and export updated per-frame 2D berry ID maps when promoted berries or merges exist
+    W, H = dataset.get_img_wh()
+    frames = orig["frames"].astype(np.int64)
+    prom_rows_b = np.flatnonzero(orig_rows < 0)
+    prom_vis_px = np.zeros((len(prom_rows_b), T), dtype=np.int32)
+    prom_in_cl = np.zeros((len(prom_rows_b), T), dtype=bool)
+    src_mask_dir = Path(berries_npz_path).parent
+
+    merge_resolved = {}
+    kept_set = {int(bid) for bid in kept_ids}
+    for src_id, dst_id in (merge_map or {}).items():
+        cur = int(dst_id)
+        seen = {int(src_id)}
+        while cur in (merge_map or {}) and cur not in seen:
+            seen.add(cur)
+            cur = int(merge_map[cur])
+        if cur in kept_set:
+            merge_resolved[int(src_id)] = cur
+
+    lut_id_map = np.zeros(65536, dtype=np.uint16)
+    for bid in kept_ids:
+        lut_id_map[int(bid)] = np.uint16(int(bid))
+    for src_id, dst_id in merge_resolved.items():
+        lut_id_map[int(src_id)] = np.uint16(int(dst_id))
+
+    if has_new or merge_resolved or not np.array_equal(kept_ids, orig["ids"]):
+        surfels = model.berry_gaussians
+        chunk_size = 15
+        n_prom = len(prom_rows_b)
+        orig_g_mask = torch.ones(surfels.num_gaussians, dtype=torch.float32, device=device)
+        for br in prom_rows_b:
+            orig_g_mask[surfels.berry_index == int(br)] = 0.0
+        orig_g_mask = orig_g_mask[:, None]
+
+        for t in range(T):
+            fr = int(frames[t])
+            src_png = src_mask_dir / f"{fr:06d}.png"
+            if src_png.is_file():
+                lab = cv2.imread(str(src_png), cv2.IMREAD_UNCHANGED)
+                if lab is not None:
+                    lab_h, lab_w = lab.shape[:2]
+                    out_lab = lut_id_map[lab]
+                else:
+                    lab_h, lab_w = H, W
+                    out_lab = np.zeros((H, W), dtype=np.uint16)
+            else:
+                lab_h, lab_w = H, W
+                out_lab = np.zeros((H, W), dtype=np.uint16)
+
+            if n_prom > 0:
+                w2c = dataset.w2cs[t].to(device)
+                K = dataset.Ks[t].to(device)
+                tri_mask = dataset.get_mask(t).to(device)
+                ignore = dataset.get_ignore_mask(t).to(device)
+                valid_cl = (tri_mask == 1) & (ignore < 0.5)
+                best_alpha = torch.full((H, W), 0.35, dtype=torch.float32, device=device)
+                best_bid = torch.zeros((H, W), dtype=torch.int32, device=device)
+                alpha_orig = None
+                for c0 in range(0, n_prom, chunk_size):
+                    c1 = min(n_prom, c0 + chunk_size)
+                    n_c = c1 - c0
+                    feats = torch.zeros((surfels.num_gaussians, n_c + 1), dtype=torch.float32, device=device)
+                    feats[:, 0:1] = orig_g_mask
+                    for k_c in range(n_c):
+                        br = int(prom_rows_b[c0 + k_c])
+                        feats[surfels.berry_index == br, k_c + 1] = 1.0
+                    ren_ch = model.render(
+                        t, w2c[None], K[None], (W, H), berries_only=True, bg_color=0.0, colors_override=feats
+                    )
+                    ch_map = ren_ch["img"][0]
+                    if alpha_orig is None:
+                        alpha_orig = ch_map[..., 0]
+                    for k_c in range(n_c):
+                        pi = c0 + k_c
+                        br = int(prom_rows_b[pi])
+                        ap = ch_map[..., k_c + 1]
+                        front_vis = (ap > 0.35) & (ap > alpha_orig) & valid_cl
+                        prom_vis_px[pi, t] = int(front_vis.sum().item())
+                        win = front_vis & (ap > best_alpha)
+                        if win.any():
+                            best_alpha[win] = ap[win]
+                            best_bid[win] = int(kept_ids[br])
+
+                # Check projection inside cluster for occluded-vs-unknown state
+                c_p_t = torch.from_numpy(c_norm[prom_rows_b, t].astype(np.float32)).to(device)
+                pc = torch.einsum("ij,pj->pi", w2c[:3, :3], c_p_t) + w2c[:3, 3]
+                uv = torch.einsum("ij,pj->pi", K, pc)
+                u_p = (uv[:, 0] / uv[:, 2].clamp_min(1e-6)).round().long()
+                v_p = (uv[:, 1] / uv[:, 2].clamp_min(1e-6)).round().long()
+                inb = (pc[:, 2] > 1e-4) & (u_p >= 0) & (u_p < W) & (v_p >= 0) & (v_p < H)
+                for pi in range(n_prom):
+                    if inb[pi] and bool((tri_mask[v_p[pi], u_p[pi]] == 1).item()):
+                        prom_in_cl[pi, t] = True
+
+                prom_map_np = best_bid.cpu().numpy().astype(np.uint16)
+                if (lab_h, lab_w) != (H, W):
+                    prom_map_np = cv2.resize(prom_map_np, (lab_w, lab_h), interpolation=cv2.INTER_NEAREST)
+                paint = (out_lab == 0) & (prom_map_np > 0)
+                out_lab[paint] = prom_map_np[paint]
+
+            cv2.imwrite(str(export_dir / f"{fr:06d}.png"), out_lab)
+    elif src_mask_dir.resolve() != export_dir.resolve():
+        for t in range(T):
+            fr = int(frames[t])
+            src_png = src_mask_dir / f"{fr:06d}.png"
+            if src_png.is_file():
+                shutil.copyfile(src_png, export_dir / f"{fr:06d}.png")
+
+    refined = dict(orig)
+    r0_col = float(np.median(np.cbrt(np.maximum(radii_colmap.astype(np.float64), 1e-8).prod(axis=1))))
+    if has_new or len(kept_ids) != B_orig or not np.array_equal(kept_ids, orig["ids"]):
+        defaults_2d = {
+            "state": 4,
+            "sigma": np.nan,
+            "shape_weight": 0.0,
+            "cover_px": 0.0,
+            "uncovered": 0.0,
+            "depth_err": np.nan,
+            "free_share": 0.0,
+            "edge_px": np.nan,
+            "lateral_px": np.nan,
+            "outline_px": 0.0,
+        }
         for k, v in list(refined.items()):
             if k in ("frames", "w2c", "K", "G", "depth_scale", "gpa_residual", "tracklet_ids", "tracklet_berry", "recip_berry"):
                 continue
             if not k.startswith("point_") and isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == B_orig:
-                refined[k] = v[perm_orig]
+                fill_val = defaults_2d.get(k, 0)
+                if np.issubdtype(v.dtype, np.integer) and isinstance(fill_val, float) and np.isnan(fill_val):
+                    fill_val = 0
+                new_arr = np.full((B,) + v.shape[1:], fill_val, dtype=v.dtype)
+                valid_o = orig_rows >= 0
+                if valid_o.any():
+                    new_arr[valid_o] = v[orig_rows[valid_o]]
+                refined[k] = new_arr
+
+        # Union per-frame visibility metadata from merged duplicates into their surviving berry rows
+        if merge_resolved:
+            kept_id_to_row = {int(bid): i for i, bid in enumerate(kept_ids)}
+            for src_id, dst_id in merge_resolved.items():
+                sr = id_to_orig.get(int(src_id), -1)
+                dr = kept_id_to_row.get(int(dst_id), -1)
+                if sr < 0 or dr < 0:
+                    continue
+                if "state" in orig and "state" in refined:
+                    src_vis = orig["state"][sr] == 1
+                    dst_vis = refined["state"][dr] == 1
+                    take = src_vis & (~dst_vis)
+                    if take.any():
+                        refined["state"][dr, take] = 1
+                        for mk in ("edge_px", "sigma", "lateral_px", "depth_err"):
+                            if mk in orig and mk in refined:
+                                refined[mk][dr, take] = orig[mk][sr, take]
+                    for ak in ("cover_px", "shape_weight"):
+                        if ak in orig and ak in refined:
+                            refined[ak][dr] = np.where(
+                                src_vis,
+                                np.maximum(refined[ak][dr], orig[ak][sr]),
+                                refined[ak][dr],
+                            )
+
+        # Populate promoted berry per-frame metadata cleanly
+        if len(prom_rows_b) > 0:
+            for pi, br in enumerate(prom_rows_b):
+                vis_mask = prom_vis_px[pi] >= 20
+                occ_mask = (~vis_mask) & prom_in_cl[pi]
+                if "state" in refined:
+                    refined["state"][br] = np.where(vis_mask, 1, np.where(occ_mask, 3, 4)).astype(refined["state"].dtype)
+                if "shape_weight" in refined:
+                    refined["shape_weight"][br] = np.where(vis_mask, 0.5, 0.0).astype(refined["shape_weight"].dtype)
+                if "edge_px" in refined:
+                    refined["edge_px"][br] = np.where(vis_mask, 1.0, np.nan).astype(refined["edge_px"].dtype)
+                if "cover_px" in refined:
+                    refined["cover_px"][br] = prom_vis_px[pi].astype(refined["cover_px"].dtype)
+                if "sigma" in refined:
+                    refined["sigma"][br] = np.where(vis_mask, 0.075 * r0_col, np.nan).astype(refined["sigma"].dtype)
+
+        if "tracklet_berry" in refined:
+            tb = refined["tracklet_berry"].copy()
+            for src_id, dst_id in merge_resolved.items():
+                tb[tb == src_id] = dst_id
+            tb[~np.isin(tb, kept_ids)] = 0
+            refined["tracklet_berry"] = tb
+
     refined["G"] = G_colmap
     refined["radii"] = radii_colmap
     refined["poses"] = poses_colmap
     refined["x"] = x_cluster
     refined["ids"] = kept_ids
+    refined["r0"] = np.float64(r0_col)
+    refined["berry_promoted"] = promoted_np
     np.savez(export_dir / "berries_refined.npz", **refined)
 
     # Export Stage-2 stems/unassigned FG Gaussians in COLMAP world coords
@@ -1163,7 +2371,7 @@ def export_berry_outputs(model, dataset, berries_npz_path, export_dir):
         if vis_sel.any():
             write_ply(export_dir / "stems_fg.ply", fg_cano[vis_sel], fg_rgb[vis_sel])
 
-    # Diagnostics report (radii drift, aspect ratios, overlaps, flagged duplicate candidates)
+    # Diagnostics report (radii drift, aspect ratios, overlaps, promoted stats)
     r_init = berries.log_radii_init.exp().cpu().numpy()
     r_cur = berries.get_radii().cpu().numpy()
     r_ratio = r_cur / np.maximum(r_init, 1e-8)
@@ -1177,14 +2385,19 @@ def export_berry_outputs(model, dataset, berries_npz_path, export_dir):
     dmat = np.linalg.norm(c_cur[:, None] - c_cur[None, :], axis=-1)
     triu = np.triu_indices(B, k=1)
     overlap = np.maximum(0.0, rbar[triu[0]] + rbar[triu[1]] - dmat[triu]) / r0
+    ov_ellip_t, _ = canonical_ellipsoid_overlaps(berries)
+    ov_ellip = ov_ellip_t.cpu().numpy()[triu]
     ids_np = berries.ids.cpu().numpy()
     severe_pairs = [
-        {"a": int(ids_np[i]), "b": int(ids_np[j]), "overlap_r0": float(ov)}
-        for i, j, ov in zip(triu[0], triu[1], overlap)
-        if ov > 0.5
+        {"a": int(ids_np[i]), "b": int(ids_np[j]), "overlap_r0": float(ov), "ellip_overlap_r0": float(oe)}
+        for i, j, ov, oe in zip(triu[0], triu[1], overlap, ov_ellip)
+        if oe > 0.5
     ]
     diag = {
         "num_berries": int(B),
+        "num_berries_orig": int((~promoted_np).sum()),
+        "num_berries_promoted": int(promoted_np.sum()),
+        "promote_stats": dict(promote_stats) if promote_stats is not None else {},
         "num_berry_surfels": int(model.num_berry_gaussians),
         "num_stem_fg": int(model.fg.num_gaussians if model.fg is not None else 0),
         "num_bg": int(model.num_bg_gaussians),
@@ -1192,8 +2405,11 @@ def export_berry_outputs(model, dataset, berries_npz_path, export_dir):
         "aspect_med_p95_max": [float(np.median(aspect)), float(np.percentile(aspect, 95)), float(aspect.max())],
         "center_shift_r0_med_p95_max": [float(np.median(c_shift)), float(np.percentile(c_shift, 95)), float(c_shift.max())],
         "overlap_pairs_gt_0.3r0": int((overlap > 0.3).sum()),
-        "overlap_pairs_gt_0.5r0": int(len(severe_pairs)),
+        "overlap_pairs_gt_0.5r0": int((overlap > 0.5).sum()),
+        "ellip_overlap_pairs_gt_0.3r0": int((ov_ellip > 0.3).sum()),
+        "ellip_overlap_pairs_gt_0.5r0": int(len(severe_pairs)),
         "max_overlap_r0": float(overlap.max()) if len(overlap) else 0.0,
+        "max_ellip_overlap_r0": float(ov_ellip.max()) if len(ov_ellip) else 0.0,
         "flagged_severe_overlap_pairs": severe_pairs[:25],
     }
     (export_dir / "diagnostics.json").write_text(json.dumps(diag, indent=2))

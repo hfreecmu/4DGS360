@@ -93,6 +93,7 @@ class iPhoneTapip3dDataset(BaseDataset):
         self.ignore_dilate_px = int(ignore_dilate_px)
         self.berry_ids_dir = None
         self.berry_id_lut = None
+        self.berry_lut_ids = None
 
         # Check if validation split exists
         with open(osp.join(data_dir, "splits", "val.json")) as f:
@@ -347,6 +348,7 @@ class iPhoneTapip3dDataset(BaseDataset):
         ids_int = np.asarray(ids_array, dtype=np.int64)
         lut[ids_int] = np.arange(len(ids_int), dtype=np.int64)
         self.berry_id_lut = lut
+        self.berry_lut_ids = ids_int
         self.berry_ids_dir = str(berry_ids_dir)
         self.berry_id_maps = [None for _ in self.frame_names]
 

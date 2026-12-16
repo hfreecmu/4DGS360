@@ -2,7 +2,9 @@
 (StemSurfels) for joint 4DGS360 refinement and live viser skeleton visualization.
 """
 
+import json
 import math
+from pathlib import Path
 
 import numpy as np
 import roma
@@ -385,12 +387,11 @@ class StemTree(nn.Module):
             return z.new_zeros(0, 1, 3, 3), z.new_zeros(0, 1, 3), z.new_zeros(0, 3)
         R_full, p_full, xyz_cano, _ = self.forward_kinematics(ts, berries=berries)
         unseen_leaves = self.berry_node_idx[~self.berry_observed]
-        par = self.parent[unseen_leaves]
-        R_par = R_full[par]  # (U, t, 3, 3)
-        p_par = p_full[par]  # (U, t, 3)
-        off_c = self.unseen_centers_cano - xyz_cano[par]
-        c_u = p_par + torch.einsum("utij,uj->uti", R_par, off_c)
-        R_u = R_par @ self.unseen_rots_cano[:, None]
+        R_leaf = R_full[unseen_leaves]  # (U, t, 3, 3)
+        p_leaf = p_full[unseen_leaves]  # (U, t, 3)
+        off_c = self.unseen_centers_cano - xyz_cano[unseen_leaves]
+        c_u = p_leaf + torch.einsum("utij,uj->uti", R_leaf, off_c)
+        R_u = R_leaf @ self.unseen_rots_cano[:, None]
         return R_u, c_u, self.unseen_radii
 
     def compute_point_fk_transforms(self, ts, points_cano, berries=None):
@@ -730,6 +731,29 @@ def export_refined_structure(model, train_dataset, orig_structure_path, orig_ber
     }
     berry_radius_mm = float(orig_s["berry_radius_mm"]) if "berry_radius_mm" in orig_s else 8.5
     physics = calibrate_physics(tree_dict, orig_b, berry_radius_mm=berry_radius_mm)
+
+    # Audit FK-only error vs Stage-4 compliance residual so residuals never silently hide joint error.
+    _, c_tot_norm = berries.world_poses(all_ts, stem_tree=st)
+    c_tot_col = np.einsum("ji,btj->bti", A, c_tot_norm.double().cpu().numpy() * s - b_vec[None, None])
+    res_mm = np.linalg.norm(c_tot_col - c_obs_t_col, axis=-1) * float(physics["scale_m"]) * 1000.0
+    c_orig_col = orig_b["poses"][:, :, :3, 3].astype(np.float64)
+    fk_err_r0 = np.linalg.norm(c_obs_t_col - c_orig_col, axis=-1) / max(r0_col, 1e-8)
+    tot_err_r0 = np.linalg.norm(c_tot_col - c_orig_col, axis=-1) / max(r0_col, 1e-8)
+    obs_vis = orig_b["state"] == 1 if "state" in orig_b else np.ones(fk_err_r0.shape, dtype=bool)
+    tree_dict["fk_err_r0"] = fk_err_r0
+
     summary = export_all_structure_outputs(export_dir, tree_dict, orig_b, physics, prefix="refined")
-    guru.info(f"Exported refined Stage-4 structure (npz/xml/urdf/ply) to {export_dir}: {summary['files']}")
+    summary["stage4_fk_diagnostics"] = {
+        "residual_mm_median": float(np.median(res_mm)),
+        "residual_mm_p90": float(np.percentile(res_mm, 90)),
+        "residual_mm_max": float(np.max(res_mm)),
+        "fk_only_obs_rmse_r0": float(np.sqrt(np.mean(fk_err_r0[obs_vis] ** 2))) if obs_vis.any() else 0.0,
+        "fk_plus_res_obs_rmse_r0": float(np.sqrt(np.mean(tot_err_r0[obs_vis] ** 2))) if obs_vis.any() else 0.0,
+    }
+    (Path(export_dir) / "structure_refined.json").write_text(json.dumps(summary, indent=2))
+    guru.info(
+        f"Exported refined Stage-4 structure (npz/xml/urdf/ply) to {export_dir}: {summary['files']} | "
+        f"res_mm(p90={summary['stage4_fk_diagnostics']['residual_mm_p90']:.2f}, max={summary['stage4_fk_diagnostics']['residual_mm_max']:.2f}), "
+        f"fk_only_rmse={summary['stage4_fk_diagnostics']['fk_only_obs_rmse_r0']:.3f}r0"
+    )
     return summary

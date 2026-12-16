@@ -18,6 +18,10 @@ from flow3d.berries import (
     berry_id_ownership_loss,
     berry_interior_repulsion_loss,
     berry_regularization_losses,
+    merge_multiview_duplicate_berries,
+    propose_missed_berries,
+    prune_promoted_berries,
+    recenter_berries_canonical,
     sample_rademacher_codes,
     spawn_stage2_stem_gaussians,
 )
@@ -97,6 +101,14 @@ class Trainer:
 
         self.global_step = 0
         self.epoch = 0
+        self.berry_merge_map = {}
+        self.batch_berry_remap = None
+        self._berry_promoted_done = bool(
+            self.model.berries is not None and self.model.berries.promoted.any().item()
+        )
+        self._berry_pruned_done = False
+        self._berry_promote_stats = {"merged_dups": 0, "proposed": 0, "pruned": 0}
+        self._refresh_batch_berry_remap()
 
         self.viewer = None
         if port is not None:
@@ -132,6 +144,10 @@ class Trainer:
             "schedulers": scheduler_dict,
             "global_step": self.global_step,
             "epoch": self.epoch,
+            "berry_merge_map": self.berry_merge_map,
+            "berry_promoted_done": self._berry_promoted_done,
+            "berry_pruned_done": self._berry_pruned_done,
+            "berry_promote_stats": self._berry_promote_stats,
         }
         torch.save(ckpt, path)
         guru.info(f"Saved checkpoint at {self.global_step=} to {path}")
@@ -154,12 +170,24 @@ class Trainer:
         trainer.global_step = ckpt.get("global_step", 0)
         start_epoch = ckpt.get("epoch", 0)
         trainer.set_epoch(start_epoch)
+        if "berry_merge_map" in ckpt:
+            trainer.berry_merge_map = dict(ckpt["berry_merge_map"])
+        if "berry_promoted_done" in ckpt:
+            trainer._berry_promoted_done = bool(ckpt["berry_promoted_done"])
+        if "berry_pruned_done" in ckpt:
+            trainer._berry_pruned_done = bool(ckpt["berry_pruned_done"])
+        if "berry_promote_stats" in ckpt:
+            trainer._berry_promote_stats = dict(ckpt["berry_promote_stats"])
+        trainer._refresh_batch_berry_remap()
         return trainer, start_epoch
 
     def load_checkpoint_optimizers(self, opt_ckpt):
         for k, v in self.optimizers.items():
             if k in opt_ckpt:
-                v.load_state_dict(opt_ckpt[k])
+                try:
+                    v.load_state_dict(opt_ckpt[k])
+                except (ValueError, RuntimeError):
+                    guru.warning(f"Skipping optimizer state load for {k} due to shape change")
 
     def load_checkpoint_schedulers(self, sched_ckpt):
         for k, v in self.schedulers.items():
@@ -215,6 +243,25 @@ class Trainer:
             # while self.viewer.state == "paused":
                 time.sleep(0.1)
             self.viewer.lock.acquire()
+
+        if (
+            self.model.berries is not None
+            and self.model.stem_tree is None
+            and self.train_dataset is not None
+        ):
+            if (
+                self.optim_cfg.berry_promote_step > 0
+                and self.global_step >= self.optim_cfg.berry_promote_step
+                and not self._berry_promoted_done
+            ):
+                self._promote_missed_berries_step()
+            if (
+                self.optim_cfg.berry_prune_step > 0
+                and self.global_step >= self.optim_cfg.berry_prune_step
+                and self._berry_promoted_done
+                and not self._berry_pruned_done
+            ):
+                self._prune_promoted_and_respawn_stems_step()
 
         loss, stats, num_rays_per_step, num_rays_per_sec= self.compute_losses(batch)
         if loss.isnan():
@@ -781,6 +828,13 @@ class Trainer:
         masks = batch["masks"] * valid_masks
         depths = batch["depths"]
         berry_ids = batch.get("berry_ids", None)
+        if berry_ids is not None and self.batch_berry_remap is not None:
+            valid_b = berry_ids >= 0
+            remapped = torch.full_like(berry_ids, -1)
+            remapped[valid_b] = self.batch_berry_remap[
+                berry_ids[valid_b].clamp_max(len(self.batch_berry_remap) - 1)
+            ]
+            berry_ids = remapped
 
         query_tracks_2d = batch["query_tracks_2d"]
         target_ts = batch["target_ts"]
@@ -917,6 +971,8 @@ class Trainer:
         )
         if (self.model.fg.num_gaussians > 0 or self.model.num_stem_gaussians > 0) and cfg.w_berry_sil_in_stage2 > 0:
             sil_in_loss = ((1.0 - fg_alpha).clamp_min(0.0) * masks).sum() / (masks.sum() + 1e-6)
+        elif self._berry_promoted_done and not self._berry_pruned_done and cfg.w_berry_sil_in_stage2 > 0:
+            sil_in_loss = 0.5 * ((1.0 - fg_alpha).clamp_min(0.0) * masks).sum() / (masks.sum() + 1e-6)
         else:
             sil_in_loss = l1_fg.new_tensor(0.0)
         acc_loss = (((rendered_all["acc"][..., 0] - 1.0) ** 2) * valid_masks).sum() / (valid_masks.sum() + 1e-6)
@@ -981,12 +1037,14 @@ class Trainer:
             + cfg.w_berry_acc * acc_loss
             + cfg.w_berry_track * track_2d_loss
             + cfg.w_berry_coll * reg["coll"]
+            + cfg.w_berry_cano_coll * reg["cano_coll"]
             + cfg.w_berry_aspect * reg["aspect"]
             + cfg.w_berry_anchor * reg["anchor"]
             + cfg.w_berry_smooth_world * reg["smooth_world"]
             + cfg.w_berry_smooth_bases * reg["smooth_bases"]
             + cfg.w_berry_smooth_res * reg["smooth_res"]
             + cfg.w_berry_offset * reg["small_res"]
+            + cfg.w_berry_offset_mean * reg["offset_mean"]
             + cfg.w_berry_arap * reg["arap"]
             + cfg.w_surfel_color * reg["surfel_color"]
             + cfg.w_surfel_geom * reg["surfel_geom"]
@@ -1021,6 +1079,8 @@ class Trainer:
             "train/sil_in_loss": sil_in_loss.item(),
             "train/track_2d_loss": track_2d_loss.item(),
             "train/berry_coll_loss": reg["coll"].item(),
+            "train/berry_cano_coll_loss": reg["cano_coll"].item(),
+            "train/berry_offset_mean": reg["offset_mean"].item(),
             "train/berry_aspect_loss": reg["aspect"].item(),
             "train/berry_anchor_loss": reg["anchor"].item(),
             "train/berry_smooth_world": reg["smooth_world"].item(),
@@ -1068,6 +1128,129 @@ class Trainer:
             pad = torch.zeros(n_new, device=stat_v.device, dtype=stat_v.dtype)
             self.running_stats[stat_k] = torch.cat([pad, stat_v], dim=0)
         guru.info(f"Stage 2 active: spawned {n_new} outside-berry stem/residual FG Gaussians")
+
+    def _refresh_batch_berry_remap(self):
+        if self.model.berries is None or self.train_dataset is None:
+            self.batch_berry_remap = None
+            return
+        lut_ids = getattr(self.train_dataset, "berry_lut_ids", None)
+        if lut_ids is None or len(lut_ids) == 0:
+            self.batch_berry_remap = None
+            return
+        cur_ids = self.model.berries.ids.detach().cpu().numpy().astype(np.int64)
+        cur_id_to_row = {int(bid): i for i, bid in enumerate(cur_ids)}
+        remap = np.full(len(lut_ids), -1, dtype=np.int64)
+        for idx, bid in enumerate(lut_ids):
+            cur = int(bid)
+            seen = set()
+            while cur in self.berry_merge_map and cur not in seen:
+                seen.add(cur)
+                cur = int(self.berry_merge_map[cur])
+            if cur in cur_id_to_row:
+                remap[idx] = cur_id_to_row[cur]
+        self.batch_berry_remap = torch.from_numpy(remap).long().to(self.device)
+
+    @torch.no_grad()
+    def _clear_fg_gaussians(self):
+        dev = self.device
+        empty = {
+            "means": torch.zeros(0, 3, device=dev),
+            "quats": torch.zeros(0, 4, device=dev),
+            "scales": torch.zeros(0, 3, device=dev),
+            "colors": torch.zeros(0, 3, device=dev),
+            "opacities": torch.zeros(0, device=dev),
+        }
+        for k, tensor in empty.items():
+            self.model.fg.params[k] = nn.Parameter(tensor)
+
+    def _rebuild_berry_phase_optimizers(self, remaining_steps, lr_scale=0.65):
+        def _exp_decay(step, *, lr_init, lr_final, span):
+            t = np.clip(step / max(span, 1), 0.0, 1.0)
+            lr = np.exp(np.log(lr_init) * (1 - t) + np.log(lr_final) * t)
+            return lr / lr_init
+
+        lr_dict = asdict(self.lr_cfg)
+        for name, params in self.model.named_parameters():
+            split = name.split(".")
+            if len(split) != 3:
+                continue
+            part, _, field = split
+            if part not in ("berries", "berry_gaussians", "fg"):
+                continue
+            base_lr = lr_dict[part][field] * (lr_scale if part in ("berries", "berry_gaussians") else 1.0)
+            optim = torch.optim.Adam([{"params": params, "lr": base_lr, "name": name}])
+            if part == "berries":
+                fnc = functools.partial(_exp_decay, lr_final=0.15 * base_lr, span=remaining_steps)
+            else:
+                fnc = lambda _, **__: 1.0
+            self.optimizers[name] = optim
+            self.schedulers[name] = torch.optim.lr_scheduler.LambdaLR(
+                optim, functools.partial(fnc, lr_init=base_lr)
+            )
+
+        self.running_stats = {
+            "xys_grad_norm_acc": torch.zeros(self.model.num_gaussians, device=self.device),
+            "vis_count": torch.zeros(self.model.num_gaussians, device=self.device, dtype=torch.int64),
+            "max_radii": torch.zeros(self.model.num_gaussians, device=self.device),
+        }
+
+    @torch.no_grad()
+    def _promote_missed_berries_step(self):
+        guru.info(f"=== Phase 3a (step {self.global_step}): canonical re-center, multi-view dedup & berry promotion ===")
+        lut_ids = getattr(self.train_dataset, "berry_lut_ids", None)
+        recenter_berries_canonical(self.model.berries, self.train_dataset, lut_ids=lut_ids, fg=self.model.fg)
+        merge_map, _ = merge_multiview_duplicate_berries(self.model, self.train_dataset, lut_ids=lut_ids)
+        if merge_map:
+            self.berry_merge_map.update(merge_map)
+            self._berry_promote_stats["merged_dups"] += len(merge_map)
+
+        promoted = propose_missed_berries(
+            self.model,
+            self.train_dataset,
+            max_promote=self.optim_cfg.berry_promote_max,
+            device=self.device,
+        )
+        if promoted is not None:
+            self.model.berries = self.model.berries.extend(
+                promoted["ids"],
+                promoted["centers"],
+                promoted["rots"],
+                promoted["radii"],
+                promoted["vis_frac"],
+                promoted["basis_coefs"],
+                promoted["offsets"],
+                promoted["turns"],
+            )
+            self.model.berry_gaussians = self.model.berry_gaussians.extend(promoted["base_colors"])
+            self._berry_promote_stats["proposed"] += int(len(promoted["ids"]))
+
+        # Clear stems_fg so promoted berries are directly verified by multi-view RGB + silhouette loss
+        self._clear_fg_gaussians()
+        remaining = max(200, self.optim_cfg.max_steps - self.global_step)
+        self._rebuild_berry_phase_optimizers(remaining_steps=remaining, lr_scale=0.65)
+        self._refresh_batch_berry_remap()
+        self._berry_promoted_done = True
+        guru.info(
+            f"Phase 3a active: {self.model.berries.num_berries} berries "
+            f"({int(self.model.berries.promoted.sum().item())} promoted), stems_fg cleared for verification"
+        )
+
+    @torch.no_grad()
+    def _prune_promoted_and_respawn_stems_step(self):
+        guru.info(f"=== Phase 3b (step {self.global_step}): photometric pruning of promoted berries & clean stem re-spawn ===")
+        _, n_pruned = prune_promoted_berries(self.model, self.train_dataset, device=self.device)
+        self._berry_promote_stats["pruned"] += int(n_pruned)
+        remaining = max(150, self.optim_cfg.max_steps - self.global_step)
+        self._rebuild_berry_phase_optimizers(remaining_steps=remaining, lr_scale=0.35)
+        self._refresh_batch_berry_remap()
+        if self.model.fg.num_gaussians == 0:
+            self._spawn_stage2_stems()
+        self._berry_pruned_done = True
+        guru.info(
+            f"Phase 3b complete: {self.model.berries.num_berries} final berries "
+            f"({int(self.model.berries.promoted.sum().item())} promoted kept), "
+            f"{self.model.fg.num_gaussians} clean stem FG Gaussians"
+        )
 
     def log_dict(self, stats: dict):
         # Separate images from scalar metrics

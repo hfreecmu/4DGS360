@@ -206,9 +206,13 @@ def main(cfg: TrainConfig):
             expected_ids = s_hdr["berry_ids"][s_hdr["berry_observed"].astype(bool)]
         else:
             expected_ids = np.load(cfg.berries)["ids"]
-    if (berries is None) != (cfg.berries is None) or (
-        berries is not None and not np.array_equal(berries.ids.cpu().numpy(), expected_ids)
-    ):
+    ids_mismatch = (
+        berries is not None
+        and not trainer._berry_promoted_done
+        and not bool(berries.promoted.any().item())
+        and not np.array_equal(berries.ids.cpu().numpy(), expected_ids)
+    )
+    if (berries is None) != (cfg.berries is None) or ids_mismatch:
         raise ValueError(
             f"{ckpt_path} ({'no' if berries is None else len(berries.ids)} berries) does not match --berries "
             f"{cfg.berries}: use a new --work-dir"
@@ -255,26 +259,35 @@ def main(cfg: TrainConfig):
     ):
         trainer.set_epoch(epoch)
         for batch in train_loader:
+            if trainer.global_step >= cfg.optim.max_steps:
+                break
             batch = to_device(batch, device)
             loss = trainer.train_step(batch)
             pbar.set_description(f"Loss: {loss:.6f}")
 
+        is_final = epoch == cfg.num_epochs - 1 or trainer.global_step >= cfg.optim.max_steps
         with torch.no_grad():
             if validator is not None:
-                if (epoch > 0 and epoch % cfg.validate_every == 0) or (
-                    epoch == cfg.num_epochs - 1
-                ):
+                if (epoch > 0 and epoch % cfg.validate_every == 0) or is_final:
                     val_logs = validator.validate()
                     trainer.log_dict(val_logs)
                     # Also save train images during validation
                     validator.validate_train_imgs()
-                if (epoch > 0 and epoch % cfg.save_videos_every == 0) or (
-                    epoch == cfg.num_epochs - 1):
+                if (epoch > 0 and epoch % cfg.save_videos_every == 0) or is_final:
                     validator.save_train_videos(epoch)
+        if trainer.global_step >= cfg.optim.max_steps:
+            break
 
     trainer.save_checkpoint(f"{cfg.work_dir}/checkpoints/last.ckpt")
     if cfg.berries is not None and cfg.export_berries:
-        export_berry_outputs(trainer.model, train_dataset, cfg.berries, osp.join(cfg.work_dir, "export"))
+        export_berry_outputs(
+            trainer.model,
+            train_dataset,
+            cfg.berries,
+            osp.join(cfg.work_dir, "export"),
+            merge_map=trainer.berry_merge_map,
+            promote_stats=trainer._berry_promote_stats,
+        )
     if cfg.structure is not None and trainer.model.stem_tree is not None and cfg.export_berries:
         export_refined_structure(
             trainer.model, train_dataset, cfg.structure, cfg.berries, osp.join(cfg.work_dir, "export")
@@ -306,11 +319,23 @@ def initialize_and_checkpoint_model(
         model = SceneModel.init_from_state_dict(src_ckpt["model"]).to(device)
         assert model.berries is not None, f"--init-ckpt {cfg.init_ckpt} has no BerrySet"
         s_hdr = np.load(cfg.structure)
-        obs_struct_ids = s_hdr["berry_ids"][s_hdr["berry_observed"].astype(bool)]
+        obs_mask_s = s_hdr["berry_observed"].astype(bool)
+        obs_struct_ids = s_hdr["berry_ids"][obs_mask_s]
         model.filter_berries_to_ids(obs_struct_ids)
         with torch.no_grad():
             all_ts = torch.arange(model.berries.num_frames, device=device)
             stage2_motion = model.berries.transforms(all_ts, stem_tree=model.stem_tree).detach()
+            # Sync canonical observed berry centers to pre-Stage-A cleaned/graze-relaxed positions.
+            A_sn = train_dataset.transform[:3, :3].double().cpu().numpy()
+            b_sn = train_dataset.transform[:3, 3].double().cpu().numpy()
+            s_sn = float(train_dataset.scale)
+            cano_s = int(s_hdr["cano_t"])
+            id_to_row_s = {int(bid): idx for idx, bid in enumerate(s_hdr["berry_ids"]) if obs_mask_s[idx]}
+            perm_s = np.array([id_to_row_s[int(bid)] for bid in model.berries.ids.detach().cpu().numpy()], dtype=np.int64)
+            c_clean_col = s_hdr["c_berry_fk_colmap"][perm_s, cano_s].astype(np.float64)
+            c_clean_norm = torch.from_numpy((c_clean_col @ A_sn.T + b_sn[None]) / s_sn).float().to(device)
+            model.berries.params["centers"].data.copy_(c_clean_norm)
+            model.berries.centers_init.copy_(c_clean_norm)
         stem_tree = StemTree.init_from_structure_npz(cfg.structure, train_dataset, model.berries, device=device)
         model.stem_tree = stem_tree
         if cfg.enable_stem_surfels:
@@ -323,6 +348,12 @@ def initialize_and_checkpoint_model(
         guru.info(f"Saving Stage-4 initialization to {ckpt_path}")
         os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
         torch.save({"model": model.state_dict(), "epoch": 0, "global_step": 0}, ckpt_path)
+        return
+
+    if cfg.init_ckpt is not None and cfg.structure is None:
+        guru.info(f"Resuming berry checkpoint from {cfg.init_ckpt} into {ckpt_path}")
+        os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
+        shutil.copyfile(cfg.init_ckpt, ckpt_path)
         return
 
     if cfg.berries is not None:

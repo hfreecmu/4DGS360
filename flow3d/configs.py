@@ -130,12 +130,14 @@ class LossesConfig:
     w_berry_acc: float = 0.2
     w_berry_track: float = 0.5
     w_berry_coll: float = 1.0
+    w_berry_cano_coll: float = 2.5
     w_berry_aspect: float = 0.5
     w_berry_anchor: float = 0.08
     w_berry_smooth_world: float = 0.05
     w_berry_smooth_bases: float = 0.05
     w_berry_smooth_res: float = 0.05
     w_berry_offset: float = 0.002
+    w_berry_offset_mean: float = 0.15
     w_berry_arap: float = 0.05
     w_surfel_color: float = 0.01
     w_surfel_geom: float = 0.005
@@ -147,7 +149,7 @@ class LossesConfig:
     w_tree_smooth: float = 0.06
     w_tree_anchor: float = 0.08
     w_tree_clearance: float = 0.6
-    w_tree_res_reg: float = 0.15
+    w_tree_res_reg: float = 1.0
     w_stem_surfel_op: float = 0.002
 
 
@@ -167,6 +169,10 @@ class OptimizerConfig:
     berry_stage2_max_stems: int = 2500
     berry_bg_stop_control_step: int = 2200
     berry_max_stems_cap: int = 4000
+    ### Berry promotion + verification + clean stem re-spawn phase
+    berry_promote_step: int = 3600
+    berry_prune_step: int = 4300
+    berry_promote_max: int = 60
     ### Densify.
     densify_xys_grad_threshold: float = 0.0002
     densify_node_grad_threshold: float = 0.000085
