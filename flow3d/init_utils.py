@@ -36,7 +36,7 @@ def init_fg_from_tracks_3d(
     num_fg = tracks_3d.xyz.shape[0]
 
     # Initialize gaussian colors.
-    colors = torch.logit(tracks_3d.colors)
+    colors = torch.logit(tracks_3d.colors, eps=1e-4)
     # Initialize gaussian scales: find the average of the three nearest
     # neighbors in the first frame for each point and use that as the
     # scale.
@@ -175,7 +175,7 @@ def init_bg(
     bg_min_scale = bg_points_centered.quantile(0.05, dim=0)
     bg_max_scale = bg_points_centered.quantile(0.95, dim=0)
     bg_scene_scale = torch.max(bg_max_scale - bg_min_scale).item() / 2.0
-    bkdg_colors = torch.logit(points.colors)
+    bkdg_colors = torch.logit(points.colors, eps=1e-4)
 
     # Initialize gaussian scales: find the average of the three nearest
     # neighbors in the first frame for each point and use that as the

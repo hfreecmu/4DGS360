@@ -66,14 +66,14 @@ def masked_huber_loss(pred, gt, delta, mask=None, normalize=True):
 def trimmed_mse_loss(pred, gt, quantile=0.9):
     loss = F.mse_loss(pred, gt, reduction="none").mean(dim=-1)
     loss_at_quantile = torch.quantile(loss, quantile)
-    trimmed_loss = loss[loss < loss_at_quantile].mean()
+    trimmed_loss = loss[loss <= loss_at_quantile].mean()
     return trimmed_loss
 
 
 def trimmed_l1_loss(pred, gt, quantile=0.9):
     loss = F.l1_loss(pred, gt, reduction="none").mean(dim=-1)
     loss_at_quantile = torch.quantile(loss, quantile)
-    trimmed_loss = loss[loss < loss_at_quantile].mean()
+    trimmed_loss = loss[loss <= loss_at_quantile].mean()
     return trimmed_loss
 
 
